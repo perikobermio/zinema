@@ -406,7 +406,7 @@ public class PlayerActivity extends Activity {
     }
 
     private boolean isComplete(long position, long duration) {
-        return duration > 0L && position >= duration * 0.90d;
+        return duration > 0L && position >= duration * 0.80d;
     }
 
     private void markCompleted() {

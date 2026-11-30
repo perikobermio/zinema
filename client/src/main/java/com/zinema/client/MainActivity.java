@@ -3172,8 +3172,18 @@ public class MainActivity extends Activity {
     }
 
     void clearCatalogCache() {
-        homeContentScrollerCache = null;
-        homeContentViewCache = null;
+        clearCatalogCache(true);
+    }
+
+    void clearCatalogCachePreservingHomeView() {
+        clearCatalogCache(false);
+    }
+
+    void clearCatalogCache(boolean discardHomeView) {
+        if (discardHomeView) {
+            homeContentScrollerCache = null;
+            homeContentViewCache = null;
+        }
         catalogCache.clear();
         catalogCacheUpdatedAt.clear();
         catalogNodeCache.clear();
@@ -3224,7 +3234,8 @@ public class MainActivity extends Activity {
                 if (parentId == null) sortAlphabetically(rows);
                 runOnUiThread(() -> {
                     catalogVersionCheckRunning = false;
-                    if (!remoteVersion.isEmpty() && !remoteVersion.equals(catalogVersion)) clearCatalogCache();
+                    if (!remoteVersion.isEmpty() && !remoteVersion.equals(catalogVersion))
+                        clearCatalogCachePreservingHomeView();
                     if (!remoteVersion.isEmpty()) catalogVersion = remoteVersion;
                     putCatalogList(library, parentId, rows);
                     if (parentId == null) {
@@ -5579,9 +5590,20 @@ public class MainActivity extends Activity {
     }
 
     void refreshWatchedDisplay(JSONObject node) {
-        if (showingDetail && currentDetailNode != null
-                && detailNodeId.equals(currentDetailNode.optString("id", ""))) {
+        String nodeId = node.optString("id", "");
+        String detailId = currentDetailNode == null ? "" : currentDetailNode.optString("id", "");
+        boolean isCurrentDetail = showingDetail && !detailId.isEmpty()
+                && detailNodeId.equals(detailId) && detailId.equals(nodeId);
+        if (isCurrentDetail) {
+            int scrollY = contentScroller == null ? 0 : contentScroller.getScrollY();
             renderDetail(currentDetailNode);
+            if (contentScroller != null) {
+                String expectedDetailId = detailId;
+                contentScroller.post(() -> {
+                    if (showingDetail && expectedDetailId.equals(detailNodeId))
+                        contentScroller.scrollTo(0, scrollY);
+                });
+            }
             return;
         }
         refreshPosterCard(node);
@@ -5822,6 +5844,7 @@ public class MainActivity extends Activity {
         String key = mediaSeenKey(media);
         if (seen) prefs.edit().putBoolean(key, true).remove(watchKey(stream)).apply();
         else prefs.edit().remove(key).remove(watchKey(stream)).apply();
+        refreshEpisodeWatchedRow(media);
         scheduleProfileStateSync();
         if ("movie".equals(owner.optString("kind"))) setNodeSeen(owner.optString("id"), seen);
         if ("season".equals(owner.optString("kind"))) {
@@ -5837,6 +5860,23 @@ public class MainActivity extends Activity {
         else refreshParentOfNode(owner.optString("id", ""));
         refreshWatchedDisplay(owner);
         Toast.makeText(this, seen ? "Marcado como visto" : "Marcado como no visto", Toast.LENGTH_SHORT).show();
+    }
+
+    void refreshEpisodeWatchedRow(JSONObject media) {
+        if (content == null) return;
+        View view = findTaggedView(content, "episode-status:" + mediaSeenKey(media));
+        if (!(view instanceof TextView)) return;
+        TextView status = (TextView) view;
+        String baseText = status.getContentDescription() == null
+                ? "" : status.getContentDescription().toString();
+        boolean seen = isMediaSeen(media);
+        long position = mediaProgressPosition(media);
+        boolean inProgress = !seen && position > 10000L;
+        String suffix = seen ? "   ·   ✓ " + t("VISTO")
+                : inProgress ? "   ·   " + t("EN CURSO") + " ·   "
+                + formatTime((int) Math.min(Integer.MAX_VALUE, position)) : "";
+        status.setText(baseText + suffix);
+        status.setTextColor(seen ? 0xFF79E3B7 : inProgress ? 0xFFFFC078 : MUTED);
     }
 
     void updateSeriesSuggestionAfterManualWatch() {
@@ -8300,6 +8340,8 @@ public class MainActivity extends Activity {
             if (incomingPending && !extension.isEmpty()) subText += "   ·   " + extension;
             TextView sub = label(subText + watched,
                     12, watchedEpisode ? 0xFF79E3B7 : inProgress ? 0xFFFFC078 : MUTED, false);
+            sub.setTag("episode-status:" + mediaSeenKey(file));
+            sub.setContentDescription(subText);
             texts.addView(name);
             LinearLayout.LayoutParams subP = new LinearLayout.LayoutParams(-1, -2);
             subP.topMargin = d(4);
@@ -9006,6 +9048,7 @@ public class MainActivity extends Activity {
                 final List<JSONObject> homeSnapshot = updatedHome;
                 runOnUiThread(() -> {
                     clearCatalogCache();
+                    imageCache.evictAll();
                     movies = updatedMovies;
                     series = updatedSeries;
                     homeCatalog = homeSnapshot;
