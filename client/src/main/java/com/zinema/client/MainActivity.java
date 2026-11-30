@@ -102,6 +102,36 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
+    static class CachedSectionView {
+        final ScrollView scroller;
+        final LinearLayout content;
+        final String profileId;
+        final String language;
+        final boolean lightInterface;
+        final Map<Character, View> alphabetAnchors;
+        final String listingTitle;
+        final String listingSubtitle;
+        final List<JSONObject> listingNodes;
+        final boolean alphabetVisible;
+
+        CachedSectionView(ScrollView scroller, LinearLayout content, String profileId,
+                          String language, boolean lightInterface,
+                          Map<Character, View> alphabetAnchors, String listingTitle,
+                          String listingSubtitle, List<JSONObject> listingNodes,
+                          boolean alphabetVisible) {
+            this.scroller = scroller;
+            this.content = content;
+            this.profileId = profileId;
+            this.language = language;
+            this.lightInterface = lightInterface;
+            this.alphabetAnchors = new HashMap<>(alphabetAnchors);
+            this.listingTitle = listingTitle;
+            this.listingSubtitle = listingSubtitle;
+            this.listingNodes = listingNodes == null ? new ArrayList<>() : new ArrayList<>(listingNodes);
+            this.alphabetVisible = alphabetVisible;
+        }
+    }
+
     static class RecommendationRowState {
         String nodeId;
         String scope;
@@ -224,11 +254,8 @@ public class MainActivity extends Activity {
     LinearLayout page;
     LinearLayout content;
     ScrollView contentScroller;
-    ScrollView homeContentScrollerCache;
-    LinearLayout homeContentViewCache;
-    String homeViewCacheProfileId = "";
-    String homeViewCacheLanguage = "";
-    boolean homeRestoreRequested;
+    final Map<String, CachedSectionView> sectionViewCache = new HashMap<>();
+    boolean restoreCachedSectionRequested;
     boolean homeViewRestoredInShell;
     LinearLayout playbackCapacityBanner;
     TextView backButton;
@@ -242,6 +269,7 @@ public class MainActivity extends Activity {
     String selectedSection = "home";
     String lastSearchQuery;
     String detailNodeId = "";
+    int detailOpenGeneration;
     String detailReturnFocusTag = "";
     String pendingFocusRestoreTag = "";
     JSONObject currentDetailNode;
@@ -681,32 +709,71 @@ public class MainActivity extends Activity {
         return getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
     }
 
+    boolean isLightInterface() {
+        return prefs.getBoolean("light_interface", isTelevision());
+    }
+
     String trimBase(String value) {
         String result = value == null ? "" : value.trim();
         while (result.endsWith("/")) result = result.substring(0, result.length() - 1);
         return result;
     }
 
+    String rootSectionCacheKey() {
+        if (showingDetail || showingAdmin || showingProfiles || metadataEditorMode) return "";
+        if (!libraryMode && breadcrumbs.isEmpty() && lastSearchQuery == null
+                && "home".equals(selectedSection)) return "home";
+        if (libraryMode && breadcrumbs.isEmpty()
+                && ("movies".equals(selectedSection) || "series".equals(selectedSection)))
+            return selectedSection;
+        return "";
+    }
+
+    void rememberCurrentSectionView() {
+        String key = rootSectionCacheKey();
+        if (key.isEmpty() || contentScroller == null || content == null) return;
+        sectionViewCache.put(key, new CachedSectionView(contentScroller, content,
+                activeProfileId(), prefs.getString("language", "es"), isLightInterface(), alphabetAnchors,
+                key.equals("home") ? "" : currentListingTitle,
+                key.equals("home") ? "" : currentListingSubtitle,
+                key.equals("home") ? null : currentListingNodes,
+                key.equals("home") || alphabetVisible));
+    }
+
+    void invalidateSectionViewCache() {
+        sectionViewCache.clear();
+        homeGenreBuildToken++;
+        gridBuildTokensByContent.clear();
+    }
+
     void buildShell(String title) {
         hideHomeLoadingOverlay();
-        homeGenreBuildToken++;
         homeViewRestoredInShell = false;
-        boolean restoreHomeView = homeRestoreRequested && homeContentScrollerCache != null
-                && homeContentViewCache != null
-                && activeProfileId().equals(homeViewCacheProfileId)
-                && prefs.getString("language", "es").equals(homeViewCacheLanguage);
-        homeRestoreRequested = false;
-        homeViewRestoredInShell = restoreHomeView;
+        String cacheKey = rootSectionCacheKey();
+        CachedSectionView cachedSection = restoreCachedSectionRequested && !cacheKey.isEmpty()
+                ? sectionViewCache.get(cacheKey) : null;
+        boolean restoreSectionView = cachedSection != null
+                && activeProfileId().equals(cachedSection.profileId)
+                && prefs.getString("language", "es").equals(cachedSection.language)
+                && isLightInterface() == cachedSection.lightInterface;
+        if (cachedSection != null && !restoreSectionView) sectionViewCache.remove(cacheKey);
+        restoreCachedSectionRequested = false;
+        homeViewRestoredInShell = restoreSectionView;
         frame = new FrameLayout(this);
         boolean kidTheme = isActiveKidProfile() && !showingAdmin;
-        GradientDrawable appBackground = new GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                kidTheme
-                        ? new int[]{0xFF172B55, 0xFF453078, 0xFF8B3C77, 0xFF176C83}
-                        : new int[]{0xFF22243A, 0xFF141925, 0xFF191520, 0xFF29202D});
-        frame.setBackground(appBackground);
+        boolean lightInterface = isLightInterface();
+        if (lightInterface) {
+            frame.setBackgroundColor(kidTheme ? 0xFF172B55 : 0xFF141925);
+        } else {
+            GradientDrawable appBackground = new GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    kidTheme
+                            ? new int[]{0xFF172B55, 0xFF453078, 0xFF8B3C77, 0xFF176C83}
+                            : new int[]{0xFF22243A, 0xFF141925, 0xFF191520, 0xFF29202D});
+            frame.setBackground(appBackground);
+        }
         frame.setClipChildren(false);
-        if (kidTheme) {
+        if (kidTheme && !lightInterface) {
             View confetti = new View(this) {
                 final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
                 @Override protected void onDraw(Canvas canvas) {
@@ -733,8 +800,8 @@ public class MainActivity extends Activity {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(d(20), d(20), d(16), d(8));
         bar.setBackgroundColor(kidTheme ? 0xF12A3767 : 0xF0141721);
-        bar.setElevation(d(8));
-        bar.setTranslationZ(d(8));
+        bar.setElevation(lightInterface ? 0 : d(8));
+        bar.setTranslationZ(lightInterface ? 0 : d(8));
         backButton = navAction("‹", "Atrás", v -> onBackPressed());
         backButton.setTextSize(30);
         boolean libraryRoot = libraryMode && !showingDetail && breadcrumbs.isEmpty()
@@ -778,18 +845,35 @@ public class MainActivity extends Activity {
 
         navScroll = new HorizontalScrollView(this);
         navScroll.setHorizontalScrollBarEnabled(false);
-        navScroll.setElevation(d(6));
-        navScroll.setTranslationZ(d(6));
+        navScroll.setElevation(lightInterface ? 0 : d(6));
+        navScroll.setTranslationZ(lightInterface ? 0 : d(6));
         navScroll.setBackgroundColor(kidTheme ? 0xF1373978 : 0xF0141721);
         LinearLayout nav = new LinearLayout(this);
         nav.setPadding(d(16), 0, d(16), d(8));
-        nav.addView(navChip("Inicio", () -> loadHome(), selectedSection.equals("home")));
-        nav.addView(navChip("Películas", () -> openLibrary("movies"), selectedSection.equals("movies")));
-        nav.addView(navChip("Series", () -> openLibrary("series"), selectedSection.equals("series")));
+        View homeTab = navChip("Inicio", this::openHomeFromNavigation, selectedSection.equals("home"));
+        homeTab.setTag("nav-section:home");
+        nav.addView(homeTab);
+        View moviesTab = navChip("Películas", () -> openLibrary("movies"), selectedSection.equals("movies"));
+        moviesTab.setTag("nav-section:movies");
+        nav.addView(moviesTab);
+        View seriesTab = navChip("Series", () -> openLibrary("series"), selectedSection.equals("series"));
+        seriesTab.setTag("nav-section:series");
+        nav.addView(seriesTab);
         alphabetToggleButton = navChip("A–Z", this::toggleAlphabet, alphabetVisible);
         alphabetToggleButton.setContentDescription(t("Mostrar u ocultar el abecedario"));
         nav.addView(alphabetToggleButton);
-        alphabetToggleButton.setVisibility(View.GONE);
+        boolean restoreAlphabetToggle = restoreSectionView && libraryMode && breadcrumbs.isEmpty()
+                && ("movies".equals(selectedSection) || "series".equals(selectedSection));
+        alphabetToggleButton.setVisibility(restoreAlphabetToggle ? View.VISIBLE : View.GONE);
+        if (restoreAlphabetToggle) {
+            alphabetVisible = cachedSection.alphabetVisible;
+            currentListingTitle = cachedSection.listingTitle;
+            currentListingSubtitle = cachedSection.listingSubtitle;
+            currentListingNodes = new ArrayList<>(cachedSection.listingNodes);
+            alphabetToggleButton.setAlpha(alphabetVisible ? 1f : 0.72f);
+            alphabetToggleButton.setSelected(alphabetVisible);
+            updateAlphabetToggleAppearance();
+        }
         navScroll.addView(nav);
         page.addView(navScroll, new LinearLayout.LayoutParams(-1, d(48)));
         if (showingAdmin || showingProfiles) navScroll.setVisibility(View.GONE);
@@ -801,21 +885,27 @@ public class MainActivity extends Activity {
         playbackCapacityBanner.setVisibility(View.GONE);
         page.addView(playbackCapacityBanner, new LinearLayout.LayoutParams(-1, -2));
 
-        if (restoreHomeView) {
-            ViewParent oldParent = homeContentScrollerCache.getParent();
-            if (oldParent instanceof ViewGroup) ((ViewGroup) oldParent).removeView(homeContentScrollerCache);
-            contentScroller = homeContentScrollerCache;
-            content = homeContentViewCache;
+        if (restoreSectionView) {
+            ViewParent oldParent = cachedSection.scroller.getParent();
+            if (oldParent instanceof ViewGroup) ((ViewGroup) oldParent).removeView(cachedSection.scroller);
+            contentScroller = cachedSection.scroller;
+            content = cachedSection.content;
+            alphabetAnchors.clear();
+            alphabetAnchors.putAll(cachedSection.alphabetAnchors);
         } else {
             contentScroller = new ScrollView(this);
             contentScroller.setFillViewport(true);
             contentScroller.setVerticalScrollBarEnabled(false);
-            GradientDrawable sectionBackground = new GradientDrawable(
-                    GradientDrawable.Orientation.LEFT_RIGHT,
-                    kidTheme
-                            ? new int[]{0xD91B4670, 0xD943347A, 0xD92D6874}
-                            : new int[]{0xFF19243A, 0xFF131925, 0xFF211923});
-            contentScroller.setBackground(sectionBackground);
+            if (lightInterface) {
+                contentScroller.setBackgroundColor(kidTheme ? 0xFF1A2840 : 0xFF171B24);
+            } else {
+                GradientDrawable sectionBackground = new GradientDrawable(
+                        GradientDrawable.Orientation.LEFT_RIGHT,
+                        kidTheme
+                                ? new int[]{0xD91B4670, 0xD943347A, 0xD92D6874}
+                                : new int[]{0xFF19243A, 0xFF131925, 0xFF211923});
+                contentScroller.setBackground(sectionBackground);
+            }
             contentScroller.setClipChildren(false);
             contentScroller.setClipToPadding(false);
             content = new LinearLayout(this);
@@ -832,6 +922,15 @@ public class MainActivity extends Activity {
         refreshPlaybackCapacityUi();
         frame.post(() -> {
             loadVisibleLazyRows();
+            if (restoreSectionView && !pendingFocusRestoreTag.isEmpty()) {
+                View restoredFocus = findTaggedView(content, pendingFocusRestoreTag);
+                if (restoredFocus != null) {
+                    restoredFocus.requestFocus();
+                    pendingFocusRestoreTag = "";
+                    return;
+                }
+            }
+            if (showingDetail) return;
             if (showingAdmin) {
                 backButton.requestFocus();
                 return;
@@ -936,20 +1035,25 @@ public class MainActivity extends Activity {
         outline.setColor(Color.TRANSPARENT);
         outline.setCornerRadius(d(9));
         outline.setStroke(d(1), Color.TRANSPARENT);
-        boolean posterFocus = scaleOnFocus && isTelevision();
+        boolean posterFocus = scaleOnFocus && isTelevision() && !isLightInterface();
         if (!posterFocus) view.setForeground(outline);
         if (view instanceof ViewGroup) ((ViewGroup) view).setClipChildren(false);
         view.setOnFocusChangeListener((focusedView, hasFocus) -> {
-            if (!(scaleOnFocus && isTelevision())) {
+            if (!(scaleOnFocus && isTelevision() && !isLightInterface())) {
                 int focusColor = isActiveKidProfile() ? 0xFFFFD166 : RED;
                 outline.setStroke(d(hasFocus ? 2 : 1), hasFocus ? focusColor : Color.TRANSPARENT);
                 focusedView.setForeground(outline);
             } else {
                 setTvFocusSiblingsDimmed(focusedView, hasFocus);
             }
-            focusedView.animate().cancel();
-            float scale = hasFocus && scaleOnFocus && isTelevision() ? 1.035f : 1f;
-            focusedView.animate().scaleX(scale).scaleY(scale).setDuration(90).start();
+            if (!isLightInterface()) {
+                focusedView.animate().cancel();
+                float scale = hasFocus && scaleOnFocus && isTelevision() ? 1.035f : 1f;
+                focusedView.animate().scaleX(scale).scaleY(scale).setDuration(90).start();
+            } else {
+                focusedView.setScaleX(1f);
+                focusedView.setScaleY(1f);
+            }
             // La sombra por elevación obliga a recalcular el contorno en cada foco; en TV se evita.
             if (!isTelevision()) focusedView.setElevation(hasFocus ? d(7) : 0);
         });
@@ -1002,11 +1106,38 @@ public class MainActivity extends Activity {
         tab.setFocusable(true);
         tab.setClickable(true);
         tab.setOnClickListener(v -> {
-            if (active && !"A–Z".equals(title)) return;
+            if (active && !showingDetail && !"A–Z".equals(title)) return;
             action.run();
         });
         applyTvFocusStyle(tab, false);
         return tab;
+    }
+
+    void refreshNavSelection() {
+        if (navScroll == null || navScroll.getChildCount() == 0) return;
+        View navContent = navScroll.getChildAt(0);
+        if (!(navContent instanceof ViewGroup)) return;
+        ViewGroup tabs = (ViewGroup) navContent;
+        for (int i = 0; i < tabs.getChildCount(); i++) {
+            View tab = tabs.getChildAt(i);
+            Object tag = tab.getTag();
+            if (!(tag instanceof String) || !((String) tag).startsWith("nav-section:")) continue;
+            boolean active = selectedSection.equals(((String) tag).substring("nav-section:".length()));
+            if (!(tab instanceof ViewGroup) || ((ViewGroup) tab).getChildCount() < 2) continue;
+            ViewGroup chip = (ViewGroup) tab;
+            View textView = chip.getChildAt(0);
+            View indicator = chip.getChildAt(1);
+            if (textView instanceof TextView) {
+                TextView text = (TextView) textView;
+                text.setTextColor(active ? Color.WHITE
+                        : isActiveKidProfile() ? 0xFFE3DCFF : MUTED);
+                text.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            }
+            indicator.setBackground(round(active ? (isActiveKidProfile() ? 0xFFFFD166 : RED)
+                    : Color.TRANSPARENT, d(2)));
+            chip.setBackground(isActiveKidProfile() && active
+                    ? round(0x554F61B1, d(14)) : null);
+        }
     }
 
     void showLoading(String message) {
@@ -1315,6 +1446,7 @@ public class MainActivity extends Activity {
     }
 
     void loadHome() {
+        detailOpenGeneration++;
         stopIncomingDownloadStatusPolling();
         showingDownloadManagement = false;
         showingAdmin = false;
@@ -1344,7 +1476,7 @@ public class MainActivity extends Activity {
         selectedSection = "home";
         breadcrumbs.clear();
         breadcrumbScrollPositions.clear();
-        homeRestoreRequested = true;
+        restoreCachedSectionRequested = true;
         buildShell("Inicio");
         if (homeViewRestoredInShell) {
             fetchPlaybackCapacityAfterHome();
@@ -1356,6 +1488,10 @@ public class MainActivity extends Activity {
             if (loadingContent == content && "home".equals(selectedSection)
                     && !showingAdmin && !showingProfiles) loadHomeContent();
         }, 40L);
+    }
+
+    void openHomeFromNavigation() {
+        loadHome();
     }
 
     void loadHomeContent() {
@@ -3180,10 +3316,7 @@ public class MainActivity extends Activity {
     }
 
     void clearCatalogCache(boolean discardHomeView) {
-        if (discardHomeView) {
-            homeContentScrollerCache = null;
-            homeContentViewCache = null;
-        }
+        if (discardHomeView) invalidateSectionViewCache();
         catalogCache.clear();
         catalogCacheUpdatedAt.clear();
         catalogNodeCache.clear();
@@ -3285,8 +3418,7 @@ public class MainActivity extends Activity {
     }
 
     void renderHome() {
-        homeContentScrollerCache = null;
-        homeContentViewCache = null;
+        homeGenreBuildToken++;
         refreshProfileChip();
         content.removeAllViews();
         List<JSONObject> resume = readContinueWatching();
@@ -3393,9 +3525,12 @@ public class MainActivity extends Activity {
             int nextGenre;
 
             @Override public void run() {
-                if (token != homeGenreBuildToken || target != content || isFinishing()
-                        || showingDetail || showingAdmin || showingProfiles || libraryMode
-                        || !"home".equals(selectedSection)) {
+                CachedSectionView cachedHome = sectionViewCache.get("home");
+                boolean targetIsCachedHome = cachedHome != null && cachedHome.content == target;
+                if (token != homeGenreBuildToken || (target != content && !targetIsCachedHome)
+                        || isFinishing() || (target == content
+                        && (showingDetail || showingAdmin || showingProfiles || libraryMode
+                        || !"home".equals(selectedSection)))) {
                     if (token == homeGenreBuildToken) hideHomeLoadingOverlay();
                     return;
                 }
@@ -3416,7 +3551,7 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                addGenreRow(genre, genreItems);
+                addGenreRow(target, genre, genreItems);
                 if (nextGenre < genres.size()) {
                     target.postDelayed(this, homeLoadingOverlay != null ? 16L : 40L);
                 } else {
@@ -3428,11 +3563,8 @@ public class MainActivity extends Activity {
     }
 
     void rememberHomeView() {
-        if (contentScroller == null || content == null || !"home".equals(selectedSection)) return;
-        homeContentScrollerCache = contentScroller;
-        homeContentViewCache = content;
-        homeViewCacheProfileId = activeProfileId();
-        homeViewCacheLanguage = prefs.getString("language", "es");
+        if (!"home".equals(selectedSection) || libraryMode) return;
+        rememberCurrentSectionView();
     }
 
     void collectPendingHomeItems(JSONObject node, String parentSeriesTitle,
@@ -3807,7 +3939,7 @@ public class MainActivity extends Activity {
         content.addView(section, p);
     }
 
-    void addGenreRow(String genre, List<JSONObject> nodes) {
+    void addGenreRow(LinearLayout target, String genre, List<JSONObject> nodes) {
         if (nodes == null || nodes.isEmpty()) return;
         LinearLayout section = new LinearLayout(this);
         section.setOrientation(LinearLayout.VERTICAL);
@@ -3846,7 +3978,7 @@ public class MainActivity extends Activity {
         section.addView(horizontal);
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
         p.bottomMargin = d(8);
-        content.addView(section, p);
+        target.addView(section, p);
     }
 
     void openPopularGenreWindow(String genre) {
@@ -4636,9 +4768,16 @@ public class MainActivity extends Activity {
     }
 
     GradientDrawable gradientRound(int[] colors, int radius) {
+        if (isLightInterface() && colors != null && colors.length > 0)
+            return round(colors[0], radius);
         GradientDrawable drawable = new GradientDrawable(GradientDrawable.Orientation.TL_BR, colors);
         drawable.setCornerRadius(radius);
         return drawable;
+    }
+
+    android.graphics.drawable.Drawable bottomShade(int[] colors) {
+        if (isLightInterface()) return new android.graphics.drawable.ColorDrawable(0x99090A0D);
+        return new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, colors);
     }
 
     File imageDiskFile(String url) {
@@ -4926,6 +5065,7 @@ public class MainActivity extends Activity {
     }
 
     void openLibrary(String library) {
+        detailOpenGeneration++;
         leaveStartupHomeWait();
         libraryMode = true;
         showingDetail = false;
@@ -4934,11 +5074,14 @@ public class MainActivity extends Activity {
         currentLibrary = library;
         breadcrumbs.clear();
         breadcrumbScrollPositions.clear();
+        restoreCachedSectionRequested = true;
         buildShell(library.equals("movies") ? "Películas" : "Series");
+        if (homeViewRestoredInShell) {
+            return;
+        }
         List<JSONObject> cached = getCachedCatalogList(library, null);
         if (cached != null) {
             renderListing(library.equals("movies") ? "Películas" : "Series", cached);
-            maybeRefreshCatalogListing(library, null);
             return;
         }
         showLoading("Cargando catálogo…");
@@ -5007,6 +5150,7 @@ public class MainActivity extends Activity {
         restoreListingScrollIfPending();
         restorePendingFocus();
         refreshPlaybackCapacityUi();
+        rememberCurrentSectionView();
     }
 
     void toggleAlphabet() {
@@ -5196,6 +5340,7 @@ public class MainActivity extends Activity {
     void addGrid(List<JSONObject> nodes) { addGrid(nodes, false); }
 
     void addGrid(List<JSONObject> nodes, boolean progressive) {
+        final LinearLayout target = content;
         alphabetAnchors.clear();
         boolean reserveAlphabetRail = alphabetVisible && libraryMode && !showingDetail
                 && breadcrumbs.isEmpty()
@@ -5227,30 +5372,38 @@ public class MainActivity extends Activity {
         }
         int syncCount = (!progressive || reserveAlphabetRail || nodes.size() <= 60) ? nodes.size() : neededRows * columns;
         final View[] firstRow = new View[1];
-        appendGridRows(nodes, 0, syncCount, columns, cellWidth, firstRow);
+        final LinearLayout[] lastRow = new LinearLayout[1];
+        final int token = ++nextGridBuildToken;
+        gridBuildTokensByContent.put(target, token);
+        appendGridRows(target, nodes, 0, syncCount, columns, cellWidth, firstRow, lastRow);
         if (syncCount < nodes.size()) {
-            final int token = ++gridBuildToken;
             final int batch = columns * 3;
             Runnable next = new Runnable() {
                 int from = syncCount;
                 @Override public void run() {
-                    if (token != gridBuildToken || firstRow[0] == null
-                            || firstRow[0].getParent() != content || isFinishing()) return;
+                    if (!Integer.valueOf(token).equals(gridBuildTokensByContent.get(target))
+                            || firstRow[0] == null || firstRow[0].getParent() != target
+                            || isFinishing()) return;
                     int to = Math.min(nodes.size(), from + batch);
-                    appendGridRows(nodes, from, to, columns, cellWidth, firstRow);
+                    appendGridRows(target, nodes, from, to, columns, cellWidth, firstRow, lastRow);
                     from = to;
-                    if (from < nodes.size()) content.postDelayed(this, 16L);
+                    if (from < nodes.size()) target.postDelayed(this, 16L);
                 }
             };
-            content.postDelayed(next, 16L);
-        } else gridBuildToken++;
+            target.postDelayed(next, 16L);
+        }
     }
 
-    int gridBuildToken;
-    LinearLayout gridLastRow;
+    int nextGridBuildToken;
+    final Map<LinearLayout, Integer> gridBuildTokensByContent = new WeakHashMap<>();
 
-    void appendGridRows(List<JSONObject> nodes, int from, int to, int columns, int cellWidth, View[] firstRow) {
-        LinearLayout row = from % columns == 0 ? null : gridLastRow;
+    void appendGridRows(LinearLayout target, List<JSONObject> nodes, int from, int to,
+                        int columns, int cellWidth, View[] firstRow, LinearLayout[] lastRow) {
+        LinearLayout row = from % columns == 0 ? null : lastRow[0];
+        CachedSectionView cachedSection = null;
+        for (CachedSectionView cached : sectionViewCache.values()) {
+            if (cached.content == target) { cachedSection = cached; break; }
+        }
         for (int index = from; index < to; index++) {
             JSONObject node = nodes.get(index);
             if (index % columns == 0 || row == null) {
@@ -5259,17 +5412,20 @@ public class MainActivity extends Activity {
                 row.setClipChildren(false);
                 row.setPadding(d(16), 0, d(16), d(14));
                 row.setTag("alphabet-anchor:" + alphabetInitial(displayTitle(node)));
-                content.addView(row, new LinearLayout.LayoutParams(-1, -2));
+                target.addView(row, new LinearLayout.LayoutParams(-1, -2));
                 if (firstRow[0] == null) firstRow[0] = row;
             }
             View card = posterCard(node);
             char initial = alphabetInitial(displayTitle(node));
-            if (!alphabetAnchors.containsKey(initial)) alphabetAnchors.put(initial, card);
+            if (target == content && !alphabetAnchors.containsKey(initial))
+                alphabetAnchors.put(initial, card);
+            if (cachedSection != null && !cachedSection.alphabetAnchors.containsKey(initial))
+                cachedSection.alphabetAnchors.put(initial, card);
             LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(cellWidth, -2);
             p.setMargins(d(4), 0, d(4), 0);
             row.addView(card, p);
         }
-        gridLastRow = row;
+        lastRow[0] = row;
     }
 
     void openNode(JSONObject node) {
@@ -5280,6 +5436,8 @@ public class MainActivity extends Activity {
             return;
         }
         String kind = node.optString("kind");
+        String sourceRootSection = rootSectionCacheKey();
+        if (!sourceRootSection.isEmpty()) rememberCurrentSectionView();
         String sourceFocusTag = focusedTagWithPrefix("catalog-node:");
         if (sourceFocusTag.isEmpty()) sourceFocusTag = focusedTagWithPrefix("recommendation:");
         if (kind.equals("collection")) {
@@ -5289,17 +5447,41 @@ public class MainActivity extends Activity {
             breadcrumbFocusTags.add(sourceFocusTag);
             breadcrumbs.add(node);
             currentLibrary = node.optString("library", currentLibrary);
+            if (!sourceRootSection.isEmpty()) {
+                restoreCachedSectionRequested = false;
+                buildShell(displayTitle(node));
+            }
             showCollectionContents(node);
         } else {
+            if (!libraryMode && breadcrumbs.isEmpty() && lastSearchQuery == null) {
+                if ("series".equals(kind)) selectedSection = "series";
+                else if ("movie".equals(kind)) selectedSection = "movies";
+                refreshNavSelection();
+            }
+            String requestedDetailId = node.optString("id", "");
+            int requestGeneration = ++detailOpenGeneration;
+            detailNodeId = requestedDetailId;
             detailReturnScrollY = contentScroller == null ? 0 : contentScroller.getScrollY();
             detailReturnFocusTag = sourceFocusTag;
             showingDetail = true;
             if (backButton != null) backButton.setVisibility(View.VISIBLE);
+            restoreCachedSectionRequested = false;
+            buildShell(displayTitle(node));
             io.execute(() -> {
                 try {
-                    JSONObject full = getCatalogNode(node.optString("id"));
-                    runOnUiThread(() -> renderDetail(full));
-                } catch (Exception e) { runOnUiThread(() -> renderError(e.getMessage())); }
+                    JSONObject full = getCatalogNode(requestedDetailId);
+                    runOnUiThread(() -> {
+                        if (requestGeneration != detailOpenGeneration || !showingDetail
+                                || !requestedDetailId.equals(detailNodeId)) return;
+                        renderDetail(full);
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> {
+                        if (requestGeneration != detailOpenGeneration || !showingDetail
+                                || !requestedDetailId.equals(detailNodeId)) return;
+                        renderError(e.getMessage());
+                    });
+                }
             });
             showLoading("Cargando ficha…");
         }
@@ -5311,7 +5493,6 @@ public class MainActivity extends Activity {
         List<JSONObject> cached = getCachedCatalogList(listingLibrary, collectionId);
         if (cached != null) {
             renderListing(displayTitle(collection), collectionSubtitle(cached), cached);
-            maybeRefreshCatalogListing(listingLibrary, collectionId);
             return;
         }
         showLoading("Abriendo " + displayTitle(collection) + "…");
@@ -5386,11 +5567,14 @@ public class MainActivity extends Activity {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(d(18), d(18), d(18), d(14));
-        GradientDrawable panelBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                isActiveKidProfile()
-                        ? new int[]{0xFF253B78, 0xFF663A87, 0xFF146E82}
-                        : new int[]{0xFF1C2332, 0xFF211B2B});
-        panelBg.setCornerRadius(d(isActiveKidProfile() ? 26 : 20));
+        GradientDrawable panelBg = isLightInterface()
+                ? round(isActiveKidProfile() ? 0xFF253B78 : 0xFF1C2332,
+                        d(isActiveKidProfile() ? 26 : 20))
+                : new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                        isActiveKidProfile()
+                                ? new int[]{0xFF253B78, 0xFF663A87, 0xFF146E82}
+                                : new int[]{0xFF1C2332, 0xFF211B2B});
+        if (!isLightInterface()) panelBg.setCornerRadius(d(isActiveKidProfile() ? 26 : 20));
         panel.setBackground(panelBg);
         TextView heading = label(title, 21, Color.WHITE, true);
         heading.setPadding(d(4), d(2), d(4), d(14));
@@ -5400,11 +5584,14 @@ public class MainActivity extends Activity {
             LinearLayout option = new LinearLayout(this);
             option.setGravity(Gravity.CENTER_VERTICAL);
             option.setPadding(d(14), d(4), d(14), d(4));
-            GradientDrawable optionBg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                    isActiveKidProfile()
-                            ? new int[]{0xFF3478A5, 0xFF7650A5}
-                            : new int[]{0xFF342737, 0xFF252D3D});
-            optionBg.setCornerRadius(d(isActiveKidProfile() ? 18 : 12));
+            GradientDrawable optionBg = isLightInterface()
+                    ? round(isActiveKidProfile() ? 0xFF3478A5 : 0xFF342737,
+                            d(isActiveKidProfile() ? 18 : 12))
+                    : new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                            isActiveKidProfile()
+                                    ? new int[]{0xFF3478A5, 0xFF7650A5}
+                                    : new int[]{0xFF342737, 0xFF252D3D});
+            if (!isLightInterface()) optionBg.setCornerRadius(d(isActiveKidProfile() ? 18 : 12));
             option.setBackground(optionBg);
             option.setFocusable(true);
             option.setClickable(true);
@@ -6601,8 +6788,7 @@ public class MainActivity extends Activity {
         if (detailImage.isEmpty()) detailImage = detailFallback;
         loadImage(detailImage, bgImage, true, detailFallback);
         View shade = new View(this);
-        shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
-                new int[]{BG, 0xCC090A0D, 0x22090A0D}));
+        shade.setBackground(bottomShade(new int[]{BG, 0xCC090A0D, 0x22090A0D}));
         banner.addView(shade, new FrameLayout.LayoutParams(-1, -1));
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
@@ -7767,6 +7953,10 @@ public class MainActivity extends Activity {
             case "El usuario debe tener al menos 3 caracteres y la contraseña 8.":
                 return "Erabiltzaileak gutxienez 3 karaktere eta pasahitzak 8 izan behar dituzte.";
             case "Ajustes de Zinema": return "Zinemaren ezarpenak";
+            case "Interfaz": return "Interfazea";
+            case "La interfaz ligera reduce efectos visuales para mejorar la fluidez.":
+                return "Interfaze arinak ikus-efektuak murrizten ditu arintasuna hobetzeko.";
+            case "Usar interfaz ligera": return "Interfaze arina erabili";
             case "Intro": return "Hasierako animazioa";
             case "Sonido del intro": return "Introko soinua";
             case "Activa o desactiva el sonido de la animación inicial.":
@@ -7919,8 +8109,7 @@ public class MainActivity extends Activity {
                 portrait.setTag("https://image.tmdb.org/t/p/w342" + profilePath);
             }
             View shade = new View(this);
-            shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
-                    new int[]{0xEE090A0D, 0x66090A0D, 0x11090A0D}));
+            shade.setBackground(bottomShade(new int[]{0xEE090A0D, 0x66090A0D, 0x11090A0D}));
             card.addView(shade, new FrameLayout.LayoutParams(-1, -1));
             LinearLayout text = new LinearLayout(this);
             text.setOrientation(LinearLayout.VERTICAL);
@@ -8709,8 +8898,7 @@ public class MainActivity extends Activity {
         banner.addView(background, new FrameLayout.LayoutParams(-1, -1));
         loadImage(episode.optString("poster_url", ""), background, true);
         View shade = new View(this);
-        shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
-                new int[]{BG, 0xCC090A0D, 0x22090A0D}));
+        shade.setBackground(bottomShade(new int[]{BG, 0xCC090A0D, 0x22090A0D}));
         banner.addView(shade, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout info = new LinearLayout(this);
@@ -9359,6 +9547,36 @@ public class MainActivity extends Activity {
         introCard.addView(introSoundSwitch, introSoundSwitchParams);
         introSoundSwitch.setOnCheckedChangeListener((button, checked) ->
                 prefs.edit().putBoolean("intro_sound_enabled", checked).apply());
+
+        LinearLayout interfaceCard = settingsCard();
+        LinearLayout.LayoutParams interfaceCardParams = new LinearLayout.LayoutParams(-1, -2);
+        interfaceCardParams.topMargin = d(14);
+        screen.addView(interfaceCard, interfaceCardParams);
+        interfaceCard.addView(label(t("Interfaz"), 14, Color.WHITE, true));
+        TextView interfaceHint = label(t("La interfaz ligera reduce efectos visuales para mejorar la fluidez."),
+                12, MUTED, false);
+        LinearLayout.LayoutParams interfaceHintParams = new LinearLayout.LayoutParams(-1, -2);
+        interfaceHintParams.topMargin = d(5);
+        interfaceCard.addView(interfaceHint, interfaceHintParams);
+        Switch lightInterfaceSwitch = new Switch(this);
+        lightInterfaceSwitch.setText(t("Usar interfaz ligera"));
+        lightInterfaceSwitch.setTextColor(Color.WHITE);
+        lightInterfaceSwitch.setButtonTintList(ColorStateList.valueOf(0xFFFF6B73));
+        lightInterfaceSwitch.setChecked(isLightInterface());
+        lightInterfaceSwitch.setTag("light-interface-switch");
+        LinearLayout.LayoutParams lightInterfaceParams = new LinearLayout.LayoutParams(-1, d(48));
+        lightInterfaceParams.topMargin = d(7);
+        interfaceCard.addView(lightInterfaceSwitch, lightInterfaceParams);
+        lightInterfaceSwitch.setOnCheckedChangeListener((button, checked) -> {
+            prefs.edit().putBoolean("light_interface", checked).apply();
+            invalidateSectionViewCache();
+            buildShell(t("Ajustes"));
+            renderAdminWindow();
+            content.post(() -> {
+                View updatedSwitch = findTaggedView(content, "light-interface-switch");
+                if (updatedSwitch != null) updatedSwitch.requestFocus();
+            });
+        });
 
         LinearLayout playerCard = settingsCard();
         LinearLayout.LayoutParams playerCardParams = new LinearLayout.LayoutParams(-1, -2);
@@ -11571,8 +11789,7 @@ public class MainActivity extends Activity {
             poster.setScaleType(ImageView.ScaleType.CENTER_CROP);
             card.addView(poster, new FrameLayout.LayoutParams(-1, -1));
             View shade = new View(this);
-            shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
-                    new int[]{0xFF090A0D, 0xAA090A0D, 0x11090A0D}));
+            shade.setBackground(bottomShade(new int[]{0xFF090A0D, 0xAA090A0D, 0x11090A0D}));
             card.addView(shade, new FrameLayout.LayoutParams(-1, -1));
             LinearLayout details = new LinearLayout(this);
             details.setOrientation(LinearLayout.VERTICAL);
@@ -11887,11 +12104,6 @@ public class MainActivity extends Activity {
                     synchronizeProfilesFromServer(false);
             }
         } else hasResumedOnce = true;
-        if (prefs != null && libraryMode && !showingDetail && !showingAdmin && !metadataEditorMode) {
-            if (breadcrumbs.isEmpty()) maybeRefreshCatalogListing(currentLibrary, null);
-            else maybeRefreshCatalogListing(currentLibrary,
-                    breadcrumbs.get(breadcrumbs.size() - 1).optString("id"));
-        }
         if (isDownloadManagementVisible()) pollIncomingDownloadStatus();
     }
 
