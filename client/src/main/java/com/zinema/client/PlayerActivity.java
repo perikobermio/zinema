@@ -10,10 +10,15 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.View;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
-import android.widget.MediaController;
+import android.widget.ImageButton;
+import android.widget.LinearLayout;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.VideoView;
@@ -42,16 +47,41 @@ public class PlayerActivity extends Activity {
     private String playbackApiBase;
     private String playbackApiToken;
     private VideoView videoView;
+    private FrameLayout playerRoot;
     private boolean internalPlayer;
     private boolean prepared;
     private boolean playbackFinishing;
-    private MediaController mediaController;
+    private LinearLayout controlsPanel;
+    private TextView playPauseButton;
+    private TextView playbackTime;
+    private SeekBar playbackSeekBar;
+    private boolean draggingSeekBar;
+    private ImageButton previousChapterButton;
+    private ImageButton nextChapterButton;
     private TextView nextEpisodeButton;
     private JSONObject nextEpisode;
+    private JSONObject previousEpisode;
     private final Handler progressHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService playbackSessionIo = Executors.newSingleThreadExecutor();
     private boolean playbackSessionReleased;
     private boolean preservePlaybackSessionOnFinish;
+    private final Runnable hideControlsTicker = () -> {
+        if (controlsPanel != null) {
+            controlsPanel.setVisibility(View.GONE);
+            if (videoView != null) videoView.requestFocus();
+        }
+    };
+    private final Runnable controlsTicker = new Runnable() {
+        @Override public void run() {
+            if (!internalPlayer || !prepared || videoView == null) return;
+            updatePlaybackControls();
+            progressHandler.postDelayed(this, 500L);
+        }
+    };
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
     private final Runnable playbackHeartbeat = new Runnable() {
         @Override public void run() {
             if (playbackSessionId == null || playbackSessionId.isEmpty() || playbackSessionReleased) return;
@@ -80,6 +110,7 @@ public class PlayerActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        hideSystemUi();
         String url = getIntent().getStringExtra("url");
         path = getIntent().getStringExtra("path");
         title = getIntent().getStringExtra("title");
@@ -99,6 +130,9 @@ public class PlayerActivity extends Activity {
         String nextRaw = getIntent().getStringExtra("next_episode_json");
         try { if (nextRaw != null && !nextRaw.isEmpty()) nextEpisode = new JSONObject(nextRaw); }
         catch (Exception ignored) { }
+        String previousRaw = getIntent().getStringExtra("previous_episode_json");
+        try { if (previousRaw != null && !previousRaw.isEmpty()) previousEpisode = new JSONObject(previousRaw); }
+        catch (Exception ignored) { }
         if (progressKey == null || progressKey.isEmpty()) progressKey = "watch:" + path;
         long resumeAt = getIntent().getLongExtra("position", 0L);
         if (url == null || url.isEmpty()) {
@@ -108,7 +142,7 @@ public class PlayerActivity extends Activity {
         }
 
         boolean preferVlc = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
-                .getString("player", "vlc").equals("vlc");
+                .getString("player", "builtin").equals("vlc");
         if (!preferVlc) {
             startInternalPlayer(url, resumeAt);
             return;
@@ -133,22 +167,12 @@ public class PlayerActivity extends Activity {
     private void startInternalPlayer(String url, long resumeAt) {
         internalPlayer = true;
         FrameLayout root = new FrameLayout(this);
+        playerRoot = root;
         root.setBackgroundColor(Color.BLACK);
         videoView = new VideoView(this);
         videoView.setFocusable(true);
         videoView.setFocusableInTouchMode(true);
-        root.addView(videoView, new FrameLayout.LayoutParams(-1, -1));
-        TextView heading = new TextView(this);
-        heading.setText(title == null || title.isEmpty() ? "Zinema" : title);
-        heading.setTextColor(Color.WHITE);
-        heading.setTextSize(18);
-        heading.setSingleLine(true);
-        heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        heading.setPadding(24, 16, 24, 16);
-        heading.setBackgroundColor(0x99000000);
-        FrameLayout.LayoutParams headingParams = new FrameLayout.LayoutParams(-1, -2,
-                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        root.addView(heading, headingParams);
+        root.addView(videoView, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         if (nextEpisode != null) {
             nextEpisodeButton = new TextView(this);
             nextEpisodeButton.setText("Ver siguiente capítulo  ▶");
@@ -163,7 +187,7 @@ public class PlayerActivity extends Activity {
             nextEpisodeButton.setVisibility(TextView.GONE);
             FrameLayout.LayoutParams nextParams = new FrameLayout.LayoutParams(-2, -2,
                     Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-            nextParams.bottomMargin = 90;
+            nextParams.bottomMargin = dp(130);
             root.addView(nextEpisodeButton, nextParams);
             nextEpisodeButton.setOnClickListener(v -> {
                 getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).edit()
@@ -171,20 +195,23 @@ public class PlayerActivity extends Activity {
                 finishWithProgress(true, false);
             });
         }
+        addPlaybackControls(root);
         setContentView(root);
-        mediaController = new MediaController(this);
-        mediaController.setAnchorView(videoView);
-        mediaController.setContentDescription("Controles de reproducción");
-        videoView.setMediaController(mediaController);
+        videoView.setOnClickListener(v -> showPlaybackControls());
         videoView.setOnPreparedListener(player -> {
             applyDefaultTracks(player);
             prepared = true;
+            centerVideo(player.getVideoWidth(), player.getVideoHeight());
             long duration = player.getDuration();
             if (resumeAt > 0L && duration > 0L && resumeAt < duration - 5000L) {
                 videoView.seekTo((int) Math.min(Integer.MAX_VALUE, resumeAt));
             }
             videoView.start();
             videoView.requestFocus();
+            updatePlaybackControls();
+            showPlaybackControls();
+            progressHandler.removeCallbacks(controlsTicker);
+            progressHandler.post(controlsTicker);
             progressHandler.removeCallbacks(nextEpisodeTicker);
             progressHandler.postDelayed(nextEpisodeTicker, 1000L);
             progressHandler.removeCallbacks(progressSaveTicker);
@@ -192,12 +219,208 @@ public class PlayerActivity extends Activity {
         });
         videoView.setOnCompletionListener(player -> finishWithProgress(true));
         videoView.setOnErrorListener((player, what, extra) -> {
-            Toast.makeText(this, "No se pudo reproducir este formato en el dispositivo.",
+            String reason = playbackErrorReason(what, extra);
+            Log.e("ZinemaPlayer", "MediaPlayer error: what=" + what + ", extra=" + extra
+                    + ", reason=" + reason);
+            Toast.makeText(this, "No se pudo reproducir: " + reason + " (" + what + "/" + extra + ").",
                     Toast.LENGTH_LONG).show();
             finishWithProgress(false);
             return true;
         });
         videoView.setVideoURI(Uri.parse(url));
+    }
+
+    private void centerVideo(int videoWidth, int videoHeight) {
+        if (playerRoot == null || videoView == null || videoWidth <= 0 || videoHeight <= 0) return;
+        playerRoot.post(() -> {
+            int availableWidth = playerRoot.getWidth();
+            int availableHeight = playerRoot.getHeight();
+            if (availableWidth <= 0 || availableHeight <= 0) return;
+            float scale = Math.min(availableWidth / (float) videoWidth,
+                    availableHeight / (float) videoHeight);
+            int width = Math.max(1, Math.round(videoWidth * scale));
+            int height = Math.max(1, Math.round(videoHeight * scale));
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(width, height, Gravity.CENTER);
+            videoView.setLayoutParams(params);
+        });
+    }
+
+    private String playbackErrorReason(int what, int extra) {
+        if (extra == MediaPlayer.MEDIA_ERROR_UNSUPPORTED)
+            return "códec o formato no compatible con este TV/deco";
+        if (extra == MediaPlayer.MEDIA_ERROR_MALFORMED)
+            return "el archivo o flujo está dañado o tiene un formato no reconocido";
+        if (extra == MediaPlayer.MEDIA_ERROR_IO)
+            return "error leyendo el vídeo desde la red";
+        if (extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT)
+            return "tiempo de espera agotado al cargar el vídeo";
+        if (what == MediaPlayer.MEDIA_ERROR_SERVER_DIED)
+            return "el decodificador del dispositivo se ha detenido";
+        return "fallo del reproductor o del decodificador del dispositivo";
+    }
+
+    private void hideSystemUi() {
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        View decor = getWindow().getDecorView();
+        int flags = View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+        decor.setSystemUiVisibility(flags);
+        decor.setOnSystemUiVisibilityChangeListener(visibility -> {
+            if ((visibility & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0)
+                decor.post(this::hideSystemUi);
+        });
+    }
+
+    private void addPlaybackControls(FrameLayout root) {
+        controlsPanel = new LinearLayout(this);
+        controlsPanel.setOrientation(LinearLayout.VERTICAL);
+        controlsPanel.setPadding(dp(18), dp(10), dp(18), dp(12));
+        controlsPanel.setBackgroundColor(0xCC08090C);
+        controlsPanel.setFocusable(false);
+        controlsPanel.setElevation(dp(8));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        controlsPanel.addView(row, new LinearLayout.LayoutParams(-1, dp(46)));
+
+        playPauseButton = new TextView(this);
+        playPauseButton.setTextColor(Color.WHITE);
+        playPauseButton.setTextSize(20);
+        playPauseButton.setGravity(Gravity.CENTER);
+        playPauseButton.setFocusable(true);
+        playPauseButton.setClickable(true);
+        row.addView(playPauseButton, new LinearLayout.LayoutParams(dp(52), -1));
+        playPauseButton.setOnClickListener(v -> togglePlayback());
+
+        playbackSeekBar = new SeekBar(this);
+        playbackSeekBar.setMax(1000);
+        playbackSeekBar.setContentDescription("Posición del vídeo");
+        playbackSeekBar.setFocusable(true);
+        LinearLayout.LayoutParams seekParams = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        seekParams.leftMargin = dp(8);
+        seekParams.rightMargin = dp(8);
+        row.addView(playbackSeekBar, seekParams);
+        playbackSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser && videoView != null && videoView.getDuration() > 0) {
+                    long target = (long) videoView.getDuration() * progress / seekBar.getMax();
+                    playbackTime.setText(formatTime(target) + " / " + formatTime(videoView.getDuration()));
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) { draggingSeekBar = true; }
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                if (videoView != null && videoView.getDuration() > 0)
+                    videoView.seekTo((int) ((long) videoView.getDuration() * seekBar.getProgress()
+                            / seekBar.getMax()));
+                draggingSeekBar = false;
+                updatePlaybackControls();
+                showPlaybackControls();
+            }
+        });
+
+        playbackTime = new TextView(this);
+        playbackTime.setTextColor(Color.WHITE);
+        playbackTime.setTextSize(13);
+        playbackTime.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
+        row.addView(playbackTime, new LinearLayout.LayoutParams(dp(96), -1));
+
+        if ("season".equals(ownerKind)) {
+            LinearLayout episodeRow = new LinearLayout(this);
+            episodeRow.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams episodeRowParams = new LinearLayout.LayoutParams(-1, dp(44));
+            episodeRowParams.topMargin = dp(6);
+            controlsPanel.addView(episodeRow, episodeRowParams);
+            previousChapterButton = episodeNavigationButton(R.drawable.ic_skip_previous,
+                    "Capítulo anterior", previousEpisode);
+            nextChapterButton = episodeNavigationButton(R.drawable.ic_skip_next,
+                    "Siguiente capítulo", nextEpisode);
+            LinearLayout.LayoutParams previousParams = new LinearLayout.LayoutParams(dp(44), dp(40));
+            previousParams.rightMargin = dp(12);
+            episodeRow.addView(previousChapterButton, previousParams);
+            LinearLayout.LayoutParams nextParams = new LinearLayout.LayoutParams(dp(44), dp(40));
+            nextParams.leftMargin = dp(12);
+            episodeRow.addView(nextChapterButton, nextParams);
+        }
+        root.addView(controlsPanel, new FrameLayout.LayoutParams(-1, -2,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+    }
+
+    private ImageButton episodeNavigationButton(int iconResource, String label, JSONObject episode) {
+        ImageButton button = new ImageButton(this);
+        button.setImageResource(iconResource);
+        button.setColorFilter(episode == null ? 0x77FFFFFF : Color.WHITE);
+        button.setScaleType(ImageButton.ScaleType.CENTER_INSIDE);
+        button.setPadding(dp(10), dp(8), dp(10), dp(8));
+        android.graphics.drawable.GradientDrawable background = new android.graphics.drawable.GradientDrawable();
+        background.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        background.setColor(episode == null ? 0x44333333 : 0xFFB20710);
+        button.setBackground(background);
+        button.setContentDescription(label);
+        button.setFocusable(episode != null);
+        button.setClickable(episode != null);
+        button.setEnabled(episode != null);
+        if (episode != null) button.setOnClickListener(v -> playEpisode(episode));
+        return button;
+    }
+
+    private void playEpisode(JSONObject episode) {
+        if (episode == null || profileId == null || profileId.isEmpty()) return;
+        getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).edit()
+                .putString("auto_play_episode:" + profileId, episode.toString()).apply();
+        finishWithProgress(false, false);
+    }
+
+    private void seekForwardTenSeconds() {
+        if (videoView == null || !prepared) return;
+        int duration = Math.max(0, videoView.getDuration());
+        videoView.seekTo(Math.min(duration, videoView.getCurrentPosition() + 10000));
+        updatePlaybackControls();
+        showPlaybackControls();
+    }
+
+    private void togglePlayback() {
+        if (videoView == null || !prepared) return;
+        if (videoView.isPlaying()) videoView.pause(); else videoView.start();
+        updatePlaybackControls();
+        showPlaybackControls();
+    }
+
+    private void updatePlaybackControls() {
+        if (videoView == null || playbackTime == null) return;
+        int position = Math.max(0, videoView.getCurrentPosition());
+        int duration = Math.max(0, videoView.getDuration());
+        playbackTime.setText(formatTime(position) + " / " + formatTime(duration));
+        if (playbackSeekBar != null && !draggingSeekBar) {
+            int progress = duration == 0 ? 0 : (int) ((long) position * playbackSeekBar.getMax() / duration);
+            playbackSeekBar.setProgress(progress);
+        }
+        if (playPauseButton != null) {
+            boolean playing = videoView.isPlaying();
+            playPauseButton.setText(playing ? "Ⅱ" : "▶");
+            playPauseButton.setContentDescription(playing ? "Pausar" : "Reproducir");
+        }
+    }
+
+    private String formatTime(long milliseconds) {
+        long totalSeconds = Math.max(0, milliseconds / 1000);
+        long hours = totalSeconds / 3600;
+        long minutes = (totalSeconds % 3600) / 60;
+        long seconds = totalSeconds % 60;
+        return hours > 0
+                ? String.format(Locale.ROOT, "%d:%02d:%02d", hours, minutes, seconds)
+                : String.format(Locale.ROOT, "%d:%02d", minutes, seconds);
+    }
+
+    private void showPlaybackControls() {
+        if (controlsPanel == null) return;
+        controlsPanel.setVisibility(View.VISIBLE);
+        progressHandler.removeCallbacks(hideControlsTicker);
+        if (videoView != null && videoView.isPlaying())
+            progressHandler.postDelayed(hideControlsTicker, 5000L);
     }
 
     private void applyDefaultTracks(MediaPlayer player) {
@@ -276,25 +499,49 @@ public class PlayerActivity extends Activity {
 
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (internalPlayer && prepared && videoView != null) {
+            View focused = getCurrentFocus();
+            boolean controlsFocused = isControlFocused(focused);
+            if (controlsFocused && (keyCode == KeyEvent.KEYCODE_DPAD_CENTER
+                    || keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                    || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                showPlaybackControls();
+                return super.onKeyDown(keyCode, event);
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && playPauseButton != null) {
+                showPlaybackControls();
+                playPauseButton.requestFocus();
+                return true;
+            }
             if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER
                     || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
                 if (videoView.isPlaying()) videoView.pause(); else videoView.start();
-                if (mediaController != null) mediaController.show();
+                updatePlaybackControls();
+                showPlaybackControls();
                 return true;
             }
             if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_MEDIA_REWIND) {
                 videoView.seekTo(Math.max(0, videoView.getCurrentPosition() - 10000));
-                if (mediaController != null) mediaController.show();
+                updatePlaybackControls();
+                showPlaybackControls();
                 return true;
             }
             if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT || keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) {
-                int duration = Math.max(0, videoView.getDuration());
-                videoView.seekTo(Math.min(duration, videoView.getCurrentPosition() + 10000));
-                if (mediaController != null) mediaController.show();
+                seekForwardTenSeconds();
                 return true;
             }
         }
         return super.onKeyDown(keyCode, event);
+    }
+
+    private boolean isControlFocused(View focused) {
+        if (focused == null || controlsPanel == null) return false;
+        View current = focused;
+        while (current != null) {
+            if (current == controlsPanel) return true;
+            if (!(current.getParent() instanceof View)) return false;
+            current = (View) current.getParent();
+        }
+        return false;
     }
 
     @Override protected void onPause() {
@@ -302,10 +549,17 @@ public class PlayerActivity extends Activity {
         super.onPause();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        hideSystemUi();
+    }
+
     @Override protected void onDestroy() {
         progressHandler.removeCallbacks(nextEpisodeTicker);
         progressHandler.removeCallbacks(progressSaveTicker);
         progressHandler.removeCallbacks(playbackHeartbeat);
+        progressHandler.removeCallbacks(hideControlsTicker);
+        progressHandler.removeCallbacks(controlsTicker);
         if (isFinishing() && !preservePlaybackSessionOnFinish) releasePlaybackSession();
         super.onDestroy();
     }

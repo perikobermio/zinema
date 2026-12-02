@@ -9593,10 +9593,10 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams playerGroupParams = new LinearLayout.LayoutParams(-1, -2);
         playerGroupParams.topMargin = d(8);
         playerCard.addView(playerGroup, playerGroupParams);
-        RadioButton zinemaPlayer = settingsRadio("Reproductor de Zinema", "builtin".equals(prefs.getString("player", "vlc")));
+        RadioButton zinemaPlayer = settingsRadio("Reproductor de Zinema", "builtin".equals(prefs.getString("player", "builtin")));
         zinemaPlayer.setId(View.generateViewId());
         playerGroup.addView(zinemaPlayer);
-        RadioButton vlcPlayer = settingsRadio("VLC", "vlc".equals(prefs.getString("player", "vlc")));
+        RadioButton vlcPlayer = settingsRadio("VLC", "vlc".equals(prefs.getString("player", "builtin")));
         vlcPlayer.setId(View.generateViewId());
         playerGroup.addView(vlcPlayer);
         playerGroup.setOnCheckedChangeListener((group, checkedId) -> {
@@ -10347,10 +10347,14 @@ public class MainActivity extends Activity {
         io.execute(() -> {
             try {
                 JSONArray requests = getArray("/api/v1/admin/content-requests");
+                JSONArray manualDownloads = new JSONArray();
+                try { manualDownloads = getArray("/api/v1/admin/telegram-manual-downloads"); }
+                catch (Exception ignored) { }
                 JSONObject downloadState = null;
                 try { downloadState = getJson("/api/v1/admin/incoming-download"); }
                 catch (Exception ignored) { }
                 JSONObject activeDownloadState = downloadState;
+                JSONArray availableManualDownloads = manualDownloads;
                 runOnUiThread(() -> {
                     if (!showingDownloadManagement || slot.getParent() == null) return;
                     slot.removeAllViews();
@@ -10599,6 +10603,17 @@ public class MainActivity extends Activity {
                                                 request, telegramDownloads.optJSONObject(which), download))
                                         .setNegativeButton(t("Cancelar"), null).show();
                             });
+                        } else if (!isSeriesRequest && !isEuskalRequest
+                                && hasManualCandidateForRequest(availableManualDownloads, request)) {
+                            Button manualDownload = iconActionButton(
+                                    R.drawable.ic_request_download, "Elegir de Telegram", false, 22, false);
+                            manualDownload.setTag("request-manual-picker:" + request.optString("id", ""));
+                            LinearLayout.LayoutParams manualDownloadParams =
+                                    new LinearLayout.LayoutParams(d(44), d(40));
+                            manualDownloadParams.rightMargin = d(8);
+                            actions.addView(manualDownload, manualDownloadParams);
+                            manualDownload.setOnClickListener(v ->
+                                    chooseManualTelegramCandidate(request, manualDownload, detailsColumn));
                         }
                         if (isEuskalRequest) {
                             Button openForum = iconActionButton(
@@ -10672,7 +10687,8 @@ public class MainActivity extends Activity {
         if (adminContentRequestsSlot != null)
             updateContentRequestDownloadIndicators(adminContentRequestsSlot, active,
                     currentMessageId, percent);
-        if (adminManualTelegramDownloadsSlot != null)
+        if (adminManualTelegramDownloadsSlot != null
+                && !"content-request".equals(state.optString("source")))
             updateContentRequestDownloadIndicators(adminManualTelegramDownloadsSlot, active,
                     currentMessageId, percent);
         if (active) scheduleIncomingDownloadStatusPoll(1000L);
@@ -10859,6 +10875,141 @@ public class MainActivity extends Activity {
         buttonParams.leftMargin = d(5);
         row.addView(download, buttonParams);
         download.setOnClickListener(v -> startManualTelegramDownload(candidate, download));
+    }
+
+    void chooseManualTelegramCandidate(JSONObject request, Button button, LinearLayout detailsColumn) {
+        if (request == null || button == null) return;
+        CharSequence initialText = button.getText();
+        CharSequence initialDescription = button.getContentDescription();
+        button.setEnabled(false);
+        button.setText("");
+        button.setContentDescription(t("Cargando descargas manuales…"));
+        io.execute(() -> {
+            try {
+                JSONArray items = getArray("/api/v1/admin/telegram-manual-downloads");
+                ArrayList<JSONObject> candidates = new ArrayList<>();
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject item = items.optJSONObject(i);
+                    if (item != null && item.optInt("season_number") == 0
+                            && isManualTelegramMatch(item, request))
+                        candidates.add(item);
+                }
+                Collections.sort(candidates, (left, right) -> Integer.compare(
+                        manualTelegramMatchScore(right, request),
+                        manualTelegramMatchScore(left, request)));
+                runOnUiThread(() -> {
+                    button.setEnabled(true);
+                    button.setText(initialText);
+                    button.setContentDescription(initialDescription);
+                    if (candidates.isEmpty()) {
+                        Toast.makeText(this, t("No hay vídeos coincidentes disponibles en Saved Messages."),
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    if (candidates.size() == 1) {
+                        JSONObject candidate = candidates.get(0);
+                        startSelectedRequestTelegramDownload(request, candidate, button, detailsColumn);
+                        return;
+                    }
+                    String[] labels = new String[candidates.size()];
+                    for (int i = 0; i < candidates.size(); i++) {
+                        JSONObject candidate = candidates.get(i);
+                        String filename = candidate.optString("filename", "").trim();
+                        String title = candidate.optString("title", "").trim();
+                        labels[i] = filename.isEmpty() ? title : filename;
+                        String description = candidate.optString("description", "").trim();
+                        if (!description.isEmpty() && !description.equals(labels[i]))
+                            labels[i] += "\n" + description;
+                    }
+                    AlertDialog picker = new AlertDialog.Builder(this)
+                            .setTitle(t("Selecciona un vídeo de Saved Messages"))
+                            .setItems(labels, (dialog, which) -> {
+                                JSONObject candidate = candidates.get(which);
+                                startSelectedRequestTelegramDownload(
+                                        request, candidate, button, detailsColumn);
+                            })
+                            .setNegativeButton(t("Cancelar"), (dialog, which) -> {
+                                button.setEnabled(true);
+                                button.setText(initialText);
+                                button.setContentDescription(initialDescription);
+                            }).create();
+                    picker.setOnCancelListener(dialog -> {
+                        button.setEnabled(true);
+                        button.setText(initialText);
+                        button.setContentDescription(initialDescription);
+                    });
+                    picker.show();
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    button.setEnabled(true);
+                    button.setText(initialText);
+                    button.setContentDescription(initialDescription);
+                    Toast.makeText(this, t("No se pudieron cargar las descargas manuales."),
+                            Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    void startSelectedRequestTelegramDownload(JSONObject request, JSONObject candidate,
+                                              Button button, LinearLayout detailsColumn) {
+        int messageId = candidate == null ? 0 : candidate.optInt("message_id");
+        if (messageId <= 0) return;
+        button.setTag("request-download-button:movie:" + messageId);
+        addRequestDownloadProgressRow(detailsColumn, messageId);
+        View progressRow = detailsColumn.findViewWithTag("request-download-progress-row:" + messageId);
+        View progressView = detailsColumn.findViewWithTag("request-download-progress:" + messageId);
+        View percentView = detailsColumn.findViewWithTag("request-download-percent:" + messageId);
+        if (progressRow != null) progressRow.setVisibility(View.VISIBLE);
+        if (progressView instanceof ProgressBar) ((ProgressBar) progressView).setIndeterminate(true);
+        if (percentView instanceof TextView) ((TextView) percentView).setText("…");
+        startContentRequestDownload(request, candidate, button, true);
+    }
+
+    int manualTelegramMatchScore(JSONObject candidate, JSONObject request) {
+        JSONObject details = request.optJSONObject("details");
+        ArrayList<String> titles = new ArrayList<>();
+        String title = request.optString("title", "").trim();
+        String originalTitle = details == null ? "" : details.optString("original_title", "").trim();
+        if (!title.isEmpty()) titles.add(title);
+        if (!originalTitle.isEmpty() && !originalTitle.equalsIgnoreCase(title)) titles.add(originalTitle);
+        String candidateText = candidate.optString("filename", "") + " "
+                + candidate.optString("title", "") + " " + candidate.optString("description", "");
+        String candidatePhrase = normalizedDownloadPhrase(candidateText);
+        String[] candidateWords = candidatePhrase.split(" ");
+        Set<String> candidateTokens = new HashSet<>(Arrays.asList(candidateWords));
+        int bestScore = 0;
+        Set<String> ignored = new HashSet<>(Arrays.asList(
+                "a", "al", "and", "de", "del", "el", "la", "las", "los", "of", "the", "y"));
+        for (String value : titles) {
+            String phrase = normalizedDownloadPhrase(value);
+            if (phrase.isEmpty()) continue;
+            if (candidatePhrase.contains(phrase)) bestScore = Math.max(bestScore, 1000 + phrase.length());
+            ArrayList<String> tokens = new ArrayList<>();
+            for (String token : phrase.split(" "))
+                if (token.length() > 1 && !ignored.contains(token)) tokens.add(token);
+            if (tokens.isEmpty()) continue;
+            int matches = 0;
+            for (String token : tokens) if (candidateTokens.contains(token)) matches++;
+            if (matches > 0) bestScore = Math.max(bestScore, matches * 100 / tokens.size());
+        }
+        return bestScore;
+    }
+
+    boolean hasManualCandidateForRequest(JSONArray candidates, JSONObject request) {
+        if (candidates == null || request == null) return false;
+        for (int i = 0; i < candidates.length(); i++) {
+            JSONObject candidate = candidates.optJSONObject(i);
+            if (candidate != null && candidate.optInt("season_number") == 0
+                    && isManualTelegramMatch(candidate, request)) return true;
+        }
+        return false;
+    }
+
+    boolean isManualTelegramMatch(JSONObject candidate, JSONObject request) {
+        int score = manualTelegramMatchScore(candidate, request);
+        return score >= 75 || score >= 1000;
     }
 
     void startManualTelegramDownload(JSONObject candidate, Button button) {
@@ -11053,6 +11204,11 @@ public class MainActivity extends Activity {
     }
 
     void startContentRequestDownload(JSONObject request, JSONObject candidate, Button button) {
+        startContentRequestDownload(request, candidate, button, false);
+    }
+
+    void startContentRequestDownload(JSONObject request, JSONObject candidate, Button button,
+                                     boolean manualSelection) {
         if (request == null || candidate == null) return;
         String requestId = request.optString("id", "");
         int messageId = candidate.optInt("message_id");
@@ -11071,11 +11227,18 @@ public class MainActivity extends Activity {
             try {
                 JSONObject payload = new JSONObject();
                 payload.put("message_id", messageId);
+                payload.put("manual_selection", manualSelection);
                 postJson("/api/v1/admin/content-requests/" + enc(requestId) + "/download", payload);
                 runOnUiThread(() -> {
                     button.setText("");
                     button.setContentDescription(t("Descarga en curso…"));
                     Toast.makeText(this, t("Descarga iniciada en Incoming."), Toast.LENGTH_LONG).show();
+                    if (manualSelection) {
+                        if (adminContentRequestsSlot != null)
+                            loadContentRequestControls(adminContentRequestsSlot);
+                        if (adminManualTelegramDownloadsSlot != null)
+                            loadManualTelegramDownloadControls(adminManualTelegramDownloadsSlot);
+                    }
                     scheduleIncomingDownloadStatusPoll(0L);
                 });
             } catch (Exception error) {
@@ -11950,6 +12113,7 @@ public class MainActivity extends Activity {
                 JSONObject ticket = postJson("/api/v1/items/" + enc(resolvedItemId) + "/playback-ticket");
                 String playbackSessionId = ticket.optString("session_id", "");
                 JSONObject nextEpisode = null;
+                JSONObject previousEpisode = null;
                 String seriesId = "";
                 int seasonNumber = 0;
                 if ("season".equals(ownerKind) && ownerNodeId != null && !ownerNodeId.isEmpty()) {
@@ -11958,6 +12122,7 @@ public class MainActivity extends Activity {
                         seriesId = playingSeason.optString("parent_id", "");
                         seasonNumber = playingSeason.optInt("season_number");
                         nextEpisode = findNextEpisode(ownerNodeId, resolvedItemId);
+                        previousEpisode = findPreviousEpisode(ownerNodeId, resolvedItemId);
                         if (nextEpisode != null && !seriesId.isEmpty()) {
                             nextEpisode.put("series_id", seriesId);
                             nextEpisode.put("suggestion_type", ownerNodeId.equals(nextEpisode.optString("owner_node_id"))
@@ -11971,10 +12136,12 @@ public class MainActivity extends Activity {
                 String url = ticketPath.startsWith("http") ? ticketPath
                         : server + (ticketPath.startsWith("/") ? ticketPath : "/" + ticketPath);
                 String nextEpisodeJson = nextEpisode == null ? "" : nextEpisode.toString();
+                String previousEpisodeJson = previousEpisode == null ? "" : previousEpisode.toString();
                 String playingSeriesId = seriesId;
                 int playingSeasonNumber = seasonNumber;
                 runOnUiThread(() -> startPlayerActivity(url, path, title, posterUrl, ownerNodeId,
-                        resolvedItemId, ownerKind, key, resumePosition, nextEpisodeJson, playbackSessionId,
+                        resolvedItemId, ownerKind, key, resumePosition, nextEpisodeJson, previousEpisodeJson,
+                        playbackSessionId,
                         playingSeriesId, playingSeasonNumber));
             } catch (Exception e) {
                 String error = e.getMessage() == null ? "" : e.getMessage();
@@ -11991,7 +12158,7 @@ public class MainActivity extends Activity {
 
     void startPlayerActivity(String url, String path, String title, String posterUrl,
                              String ownerNodeId, String mediaId, String ownerKind,
-                             String key, long position, String nextEpisodeJson,
+                             String key, long position, String nextEpisodeJson, String previousEpisodeJson,
                              String playbackSessionId,
                              String seriesId, int seasonNumber) {
         Intent intent = new Intent(this, PlayerActivity.class);
@@ -12006,6 +12173,7 @@ public class MainActivity extends Activity {
         intent.putExtra("progress_key", key);
         intent.putExtra("profile_id", activeProfileId());
         intent.putExtra("next_episode_json", nextEpisodeJson);
+        intent.putExtra("previous_episode_json", previousEpisodeJson);
         intent.putExtra("series_id", seriesId);
         intent.putExtra("season_number", seasonNumber);
         intent.putExtra("playback_session_id", playbackSessionId);
@@ -12041,6 +12209,37 @@ public class MainActivity extends Activity {
             JSONArray followingFiles = followingSeason.optJSONArray("files");
             if (followingFiles != null && followingFiles.length() > 0)
                 return nextEpisodePayload(followingFiles.optJSONObject(0), followingSeason);
+        }
+        return null;
+    }
+
+    JSONObject findPreviousEpisode(String seasonId, String mediaId) throws Exception {
+        JSONObject season = getJson("/api/v1/catalog/" + enc(seasonId));
+        JSONArray files = season.optJSONArray("files");
+        if (files != null) {
+            for (int i = 0; i < files.length(); i++) {
+                JSONObject file = files.optJSONObject(i);
+                if (file != null && mediaId.equals(file.optString("id")) && i > 0)
+                    return nextEpisodePayload(files.optJSONObject(i - 1), season);
+            }
+        }
+        String seriesId = season.optString("parent_id", "");
+        if (seriesId.isEmpty() || "null".equals(seriesId)) return null;
+        JSONObject seriesNode = getJson("/api/v1/catalog/" + enc(seriesId));
+        List<JSONObject> seasons = toList(seriesNode.optJSONArray("children"));
+        Collections.sort(seasons, Comparator.comparingInt(value -> value.optInt("season_number")));
+        int currentIndex = -1;
+        for (int i = 0; i < seasons.size(); i++) {
+            if (seasonId.equals(seasons.get(i).optString("id"))) {
+                currentIndex = i;
+                break;
+            }
+        }
+        for (int i = currentIndex - 1; i >= 0; i--) {
+            JSONObject previousSeason = getJson("/api/v1/catalog/" + enc(seasons.get(i).optString("id")));
+            JSONArray previousFiles = previousSeason.optJSONArray("files");
+            if (previousFiles != null && previousFiles.length() > 0)
+                return nextEpisodePayload(previousFiles.optJSONObject(previousFiles.length() - 1), previousSeason);
         }
         return null;
     }

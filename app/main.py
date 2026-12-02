@@ -225,6 +225,7 @@ class IncomingGenerateRequest(BaseModel):
 
 class ContentRequestDownload(BaseModel):
     message_id: int = Field(gt=0)
+    manual_selection: bool = False
 
 
 class UserProfileRequest(BaseModel):
@@ -3610,7 +3611,11 @@ def _request_telegram_downloads(request: dict[str, object],
         _download_match_tokens(request.get("title")),
         _download_match_tokens(details.get("original_title")),
     ) if tokens]
-    if not token_sets:
+    explicitly_selected_ids = {
+        int(value) for value in details.get("telegram_manual_message_ids") or []
+        if str(value).isdigit() and int(value) > 0
+    }
+    if not token_sets and not explicitly_selected_ids:
         return []
     request_type = str(request.get("request_type") or "")
     content_type = str(request.get("content_type") or "")
@@ -3633,7 +3638,8 @@ def _request_telegram_downloads(request: dict[str, object],
             filename, str(item.get("title") or ""), str(item.get("caption") or ""),
         )))
         haystack_set = set(haystack)
-        if not any(
+        manually_selected = int(item.get("message_id") or 0) in explicitly_selected_ids
+        if not manually_selected and not any(
             sum(1 for token in tokens if token in haystack_set) / len(tokens)
             >= (0.75 if len(tokens) > 1 else 1.0)
             for tokens in token_sets
@@ -3658,7 +3664,7 @@ def _request_telegram_downloads(request: dict[str, object],
                 continue
 
         request_year = request.get("year")
-        if request_year:
+        if request_year and not manually_selected:
             found_years = {int(year) for year in re.findall(r"\b(?:19|20|21)\d{2}\b", " ".join((
                 filename, str(item.get("caption") or ""),
             )))}
@@ -3929,6 +3935,39 @@ def start_content_request_download(request_id: str,
         request_payload["details"] = json.loads(row["details_json"] or "{}")
     except (TypeError, json.JSONDecodeError):
         request_payload["details"] = {}
+    if request.manual_selection:
+        if row["content_type"] != "movie":
+            raise HTTPException(status_code=409,
+                                detail="Manual selection from Saved Messages only supports movie requests")
+        message_id = int(request.message_id)
+        details = request_payload["details"]
+        selected_ids = {
+            int(value) for value in details.get("telegram_manual_message_ids") or []
+            if str(value).isdigit() and int(value) > 0
+        }
+        media = _telegram_saved_media()
+        manual_ids = {
+            int(item.get("message_id") or 0)
+            for item in _manual_telegram_downloads(media)
+        }
+        if message_id not in manual_ids and message_id not in selected_ids:
+            with TELEGRAM_SCAN_LOCK:
+                TELEGRAM_SCAN_CACHE["checked_at"] = 0.0
+            media = _telegram_saved_media()
+            manual_ids = {
+                int(item.get("message_id") or 0)
+                for item in _manual_telegram_downloads(media)
+            }
+        if message_id not in manual_ids and message_id not in selected_ids:
+            raise HTTPException(status_code=409,
+                                detail="Selected Telegram media is no longer available")
+        selected_ids.add(message_id)
+        details["telegram_manual_message_ids"] = sorted(selected_ids)
+        with closing(database()) as connection:
+            connection.execute("UPDATE content_requests SET details_json=? WHERE id=?",
+                               (json.dumps(details, ensure_ascii=False), request_id))
+            connection.commit()
+        return _start_nas_download(message_id, source="content-request")
     downloads = _request_telegram_downloads(request_payload, _telegram_saved_media())
     if not any(int(item["message_id"]) == request.message_id for item in downloads):
         # Force a fresh scan once to avoid rejecting a file that appeared after the
