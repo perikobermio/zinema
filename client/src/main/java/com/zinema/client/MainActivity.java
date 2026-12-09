@@ -5635,6 +5635,8 @@ public class MainActivity extends Activity {
             handlers.add(() -> showSeriesSeasons(node, false));
         }
         if (kind.equals("movie") || kind.equals("series")) {
+            actions.add("Modo de reproducción");
+            handlers.add(() -> showNodePlaybackMode(node));
             actions.add("Marcar como visto");
             handlers.add(() -> setNodeWatched(node, true));
             actions.add("Marcar como no visto");
@@ -5903,6 +5905,8 @@ public class MainActivity extends Activity {
         boolean favorite = isFavorite(favoriteNode);
         actions.add(favorite ? "Quitar de favoritos" : "Añadir a favoritos");
         handlers.add(() -> toggleFavorite(favoriteNode));
+        actions.add("Modo de reproducción");
+        handlers.add(() -> showMediaPlaybackMode(media, owner));
         if (canAccessAdminTools() && (metadataKind.equals("movie") || metadataKind.equals("series"))) {
             actions.add("Reintentar metadata (TMDb)");
             handlers.add(() -> retryMetadata(metadataNode));
@@ -5918,6 +5922,113 @@ public class MainActivity extends Activity {
         actions.add("Marcar como no visto");
         handlers.add(() -> setMediaWatched(media, owner, false));
         showStyledActionDialog(t("Acciones"), actions, index -> handlers.get(index).run());
+    }
+
+    void showNodePlaybackMode(JSONObject node) {
+        String kind = node.optString("kind", "");
+        String nodeId = node.optString("id", "");
+        if (nodeId.isEmpty()) return;
+        if ("series".equals(kind)) {
+            showPlaybackModeSelector("/api/v1/catalog/" + enc(nodeId) + "/playback-mode",
+                    displayTitle(node), true);
+            return;
+        }
+        if (!"movie".equals(kind)) return;
+        JSONArray files = node.optJSONArray("files");
+        if (files != null && files.length() > 0) {
+            chooseMoviePlaybackFile(node, files);
+            return;
+        }
+        io.execute(() -> {
+            try {
+                JSONObject full = getJson("/api/v1/catalog/" + enc(nodeId));
+                JSONArray fullFiles = full.optJSONArray("files");
+                runOnUiThread(() -> {
+                    if (fullFiles == null || fullFiles.length() == 0) {
+                        Toast.makeText(this, t("No se encontró el archivo de la película."), Toast.LENGTH_LONG).show();
+                    } else chooseMoviePlaybackFile(full, fullFiles);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this,
+                        t("No se pudo cargar la película: ") + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    void chooseMoviePlaybackFile(JSONObject movie, JSONArray files) {
+        List<JSONObject> available = new ArrayList<>();
+        for (int i = 0; i < files.length(); i++) {
+            JSONObject file = files.optJSONObject(i);
+            if (file != null && !file.optBoolean("is_placeholder")) available.add(file);
+        }
+        if (available.isEmpty()) return;
+        if (available.size() == 1) {
+            showMediaPlaybackMode(available.get(0), movie);
+            return;
+        }
+        List<String> names = new ArrayList<>();
+        for (JSONObject file : available)
+            names.add(file.optString("filename", file.optString("title", "Vídeo")));
+        showStyledActionDialog(t("Elige el vídeo"), names,
+                index -> showMediaPlaybackMode(available.get(index), movie));
+    }
+
+    void showMediaPlaybackMode(JSONObject media, JSONObject owner) {
+        String itemId = media == null ? "" : media.optString("id", "");
+        if (itemId.isEmpty()) return;
+        String ownerKind = owner == null ? "" : owner.optString("kind", "");
+        boolean wholeSeries = "series".equals(ownerKind) || "season".equals(ownerKind);
+        String seriesId = owner == null ? "" : owner.optString("id", "");
+        if ("season".equals(ownerKind)) seriesId = owner.optString("parent_id", "");
+        String endpoint = wholeSeries
+                ? "/api/v1/catalog/" + enc(seriesId) + "/playback-mode"
+                : "/api/v1/items/" + enc(itemId) + "/playback-mode";
+        String title = wholeSeries ? displayTitle(owner) : media.optString("title", "Vídeo");
+        showPlaybackModeSelector(endpoint, title, wholeSeries);
+    }
+
+    void showPlaybackModeSelector(String endpoint, String title, boolean wholeSeries) {
+        io.execute(() -> {
+            try {
+                JSONObject current = getJson(endpoint);
+                String mode = current.optString("mode", "direct");
+                runOnUiThread(() -> {
+                    String directLabel = "direct".equals(mode)
+                            ? "✓  Reproducir directamente (actual)" : "Reproducir directamente";
+                    String transcodeLabel = "transcode".equals(mode)
+                            ? "✓  Transcodificar al vuelo (actual)" : "Transcodificar al vuelo";
+                    List<String> choices = Arrays.asList(directLabel, transcodeLabel);
+                    showStyledActionDialog(wholeSeries
+                                    ? t("Reproducción · serie: ") + title
+                                    : t("Reproducción · ") + title,
+                            choices, selected -> {
+                                String selectedMode = selected == 0 ? "direct" : "transcode";
+                                JSONObject payload = new JSONObject();
+                                try { payload.put("mode", selectedMode); }
+                                catch (JSONException ignored) { return; }
+                                io.execute(() -> {
+                                    try {
+                                        postJson(endpoint, payload);
+                                        String result = selectedMode.equals("direct")
+                                                ? t("Se usará el archivo original.")
+                                                : wholeSeries
+                                                        ? t("La transcodificación queda activa para toda la serie.")
+                                                        : t("La transcodificación queda activa para este vídeo.");
+                                        runOnUiThread(() -> Toast.makeText(this, result, Toast.LENGTH_LONG).show());
+                                    } catch (Exception e) {
+                                        runOnUiThread(() -> Toast.makeText(this,
+                                                t("No se pudo guardar el modo: ") + e.getMessage(),
+                                                Toast.LENGTH_LONG).show());
+                                    }
+                                });
+                            });
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this,
+                        t("No se pudo consultar el modo de reproducción: ") + e.getMessage(),
+                        Toast.LENGTH_LONG).show());
+            }
+        });
     }
 
     void confirmDeleteCatalogNode(JSONObject node) {
@@ -12110,7 +12221,10 @@ public class MainActivity extends Activity {
         Toast.makeText(this, t("Preparando reproducción…"), Toast.LENGTH_SHORT).show();
         io.execute(() -> {
             try {
-                JSONObject ticket = postJson("/api/v1/items/" + enc(resolvedItemId) + "/playback-ticket");
+                JSONObject playbackRequest = new JSONObject();
+                playbackRequest.put("start_position_ms", resumePosition);
+                JSONObject ticket = postJson("/api/v1/items/" + enc(resolvedItemId)
+                        + "/playback-ticket", playbackRequest);
                 String playbackSessionId = ticket.optString("session_id", "");
                 JSONObject nextEpisode = null;
                 JSONObject previousEpisode = null;
@@ -12139,8 +12253,12 @@ public class MainActivity extends Activity {
                 String previousEpisodeJson = previousEpisode == null ? "" : previousEpisode.toString();
                 String playingSeriesId = seriesId;
                 int playingSeasonNumber = seasonNumber;
+                boolean transcoding = "transcode".equals(ticket.optString("mode", "direct"));
+                long playerPosition = transcoding ? 0L : resumePosition;
+                long positionOffset = transcoding ? ticket.optLong("position_offset_ms", 0L) : 0L;
                 runOnUiThread(() -> startPlayerActivity(url, path, title, posterUrl, ownerNodeId,
-                        resolvedItemId, ownerKind, key, resumePosition, nextEpisodeJson, previousEpisodeJson,
+                        resolvedItemId, ownerKind, key, playerPosition, positionOffset,
+                        nextEpisodeJson, previousEpisodeJson,
                         playbackSessionId,
                         playingSeriesId, playingSeasonNumber));
             } catch (Exception e) {
@@ -12158,7 +12276,8 @@ public class MainActivity extends Activity {
 
     void startPlayerActivity(String url, String path, String title, String posterUrl,
                              String ownerNodeId, String mediaId, String ownerKind,
-                             String key, long position, String nextEpisodeJson, String previousEpisodeJson,
+                             String key, long position, long positionOffset,
+                             String nextEpisodeJson, String previousEpisodeJson,
                              String playbackSessionId,
                              String seriesId, int seasonNumber) {
         Intent intent = new Intent(this, PlayerActivity.class);
@@ -12167,6 +12286,7 @@ public class MainActivity extends Activity {
         intent.putExtra("title", title);
         intent.putExtra("poster_url", posterUrl);
         intent.putExtra("position", position);
+        intent.putExtra("position_offset", positionOffset);
         intent.putExtra("owner_node_id", ownerNodeId);
         intent.putExtra("media_id", mediaId);
         intent.putExtra("owner_kind", ownerKind);

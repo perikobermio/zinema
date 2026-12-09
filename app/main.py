@@ -22,12 +22,12 @@ from typing import Annotated
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 import httpx
 from pydantic import BaseModel, Field
 from pwdlib import PasswordHash
 from starlette.middleware.gzip import GZipMiddleware
-from starlette.responses import FileResponse, Response, StreamingResponse
+from starlette.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 
 from app.catalog import EPISODE_RE, VIDEO_EXTENSIONS, scan_catalog
 from app.euskal_encodings import search_films as search_euskal_encodings_films
@@ -94,11 +94,15 @@ METADATA_RETRY_COOLDOWN_SECONDS = 60
 METADATA_RETRY_GLOBAL_LAST_REQUEST = 0.0
 METADATA_RETRY_GLOBAL_COOLDOWN_SECONDS = 10
 SCHEDULER_STARTED = False
+PLAYBACK_CLEANUP_STARTED = False
 PLAYBACK_TICKET_TTL_SECONDS = 8 * 60 * 60
 PLAYBACK_ACTIVE_TTL_SECONDS = 75
 PLAYBACK_COURTESY_SECONDS = 5 * 60
-PLAYBACK_TICKETS: dict[str, tuple[str, float, str, str]] = {}
+PLAYBACK_TICKETS: dict[str, tuple[str, float, str, str, str, int]] = {}
 PLAYBACK_TICKET_LOCK = threading.Lock()
+PLAYBACK_TRANSCODE_ROOT = DATABASE_PATH.parent / "playback-transcodes"
+PLAYBACK_TRANSCODE_JOBS: dict[str, dict[str, object]] = {}
+PLAYBACK_TRANSCODE_LOCK = threading.Lock()
 EPISODE_THUMBNAIL_LOCK = threading.Lock()
 EPISODE_THUMBNAIL_RUNNING = False
 SEASON_ART_CACHE_LOCK = threading.Lock()
@@ -241,6 +245,14 @@ class ActiveProfileRequest(BaseModel):
 
 class PlaybackLimitRequest(BaseModel):
     max_users: int = Field(ge=1, le=32)
+
+
+class PlaybackModeRequest(BaseModel):
+    mode: str = Field(pattern="^(direct|transcode)$")
+
+
+class PlaybackTicketRequest(BaseModel):
+    start_position_ms: int = Field(default=0, ge=0, le=86_400_000)
 
 
 class AccountCredentials(BaseModel):
@@ -463,6 +475,15 @@ def database() -> sqlite3.Connection:
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_playback_sessions_expiry "
         "ON playback_sessions(status, expires_at)"
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS playback_modes (
+               scope TEXT NOT NULL CHECK(scope IN ('item', 'series')),
+               scope_id TEXT NOT NULL,
+               mode TEXT NOT NULL CHECK(mode IN ('direct', 'transcode')),
+               updated_at TEXT NOT NULL,
+               PRIMARY KEY(scope, scope_id)
+           )"""
     )
     connection.execute(
         """CREATE TABLE IF NOT EXISTS catalog_view_counts (
@@ -1128,7 +1149,8 @@ def _item_select() -> str:
 def get_media_file(item_id: str) -> tuple[Path, sqlite3.Row]:
     with closing(database()) as connection:
         row = connection.execute(
-            "SELECT id, library, title, relative_path, extension, size_bytes, modified_at, available "
+            "SELECT id, library, title, relative_path, extension, size_bytes, modified_at, "
+            "available, series_node_id "
             "FROM library_items WHERE id = ?",
             (item_id,),
         ).fetchone()
@@ -1145,6 +1167,14 @@ def get_media_file(item_id: str) -> tuple[Path, sqlite3.Row]:
     if not media_path.is_file():
         raise HTTPException(status_code=404, detail="Media file not found")
     return media_path, row
+
+
+def _playback_mode_for_scope(connection: sqlite3.Connection, scope: str,
+                             scope_id: str) -> str:
+    row = connection.execute(
+        "SELECT mode FROM playback_modes WHERE scope=? AND scope_id=?", (scope, scope_id),
+    ).fetchone()
+    return row["mode"] if row is not None else "direct"
 
 
 def file_chunks(path: Path, start: int, length: int):
@@ -2113,9 +2143,41 @@ def _sync_job_payload(row: sqlite3.Row) -> SyncJob:
     return SyncJob(**values)
 
 
+def _playback_transcode_cleanup_loop() -> None:
+    while True:
+        time.sleep(60)
+        now = time.time()
+        with PLAYBACK_TICKET_LOCK:
+            expired = [ticket for ticket, grant in PLAYBACK_TICKETS.items()
+                       if grant[1] <= now]
+            for ticket in expired:
+                PLAYBACK_TICKETS.pop(ticket, None)
+            active_tickets = set(PLAYBACK_TICKETS)
+        with PLAYBACK_TRANSCODE_LOCK:
+            expired_jobs = [ticket for ticket in PLAYBACK_TRANSCODE_JOBS
+                            if ticket not in active_tickets]
+            for ticket in expired_jobs:
+                job = PLAYBACK_TRANSCODE_JOBS.pop(ticket, None)
+                if job is None:
+                    continue
+                process = job.get("process")
+                if isinstance(process, subprocess.Popen) and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                directory = job.get("directory")
+                if isinstance(directory, Path):
+                    shutil.rmtree(directory, ignore_errors=True)
+
+
 @app.on_event("startup")
 def initialize_database() -> None:
-    global SCHEDULER_STARTED, INCOMING_MONITOR_STARTED
+    global SCHEDULER_STARTED, INCOMING_MONITOR_STARTED, PLAYBACK_CLEANUP_STARTED
+    if PLAYBACK_TRANSCODE_ROOT.exists():
+        shutil.rmtree(PLAYBACK_TRANSCODE_ROOT, ignore_errors=True)
+    PLAYBACK_TRANSCODE_ROOT.mkdir(parents=True, exist_ok=True)
     age_rating_backfill_pending = False
     with closing(database()) as connection:
         for row in connection.execute("SELECT id, genres FROM catalog_nodes WHERE genres!='[]'").fetchall():
@@ -2143,6 +2205,10 @@ def initialize_database() -> None:
         threading.Thread(target=_incoming_download_monitor_loop, daemon=True,
                          name="zinema-incoming-download-monitor").start()
         INCOMING_MONITOR_STARTED = True
+    if not PLAYBACK_CLEANUP_STARTED:
+        threading.Thread(target=_playback_transcode_cleanup_loop, daemon=True,
+                         name="zinema-playback-transcode-cleanup").start()
+        PLAYBACK_CLEANUP_STARTED = True
 
 
 @app.get("/health")
@@ -4668,12 +4734,94 @@ def release_playback_session(session_id: str,
                 (now + PLAYBACK_COURTESY_SECONDS, now, session_id, device_id),
             )
         connection.commit()
+    with PLAYBACK_TICKET_LOCK:
+        session_tickets = [ticket for ticket, grant in PLAYBACK_TICKETS.items()
+                           if grant[2] == device_id and grant[3] == session_id]
+        for ticket in session_tickets:
+            PLAYBACK_TICKETS.pop(ticket, None)
+    with PLAYBACK_TRANSCODE_LOCK:
+        for ticket in session_tickets:
+            job = PLAYBACK_TRANSCODE_JOBS.pop(ticket, None)
+            if job is None:
+                continue
+            process = job.get("process")
+            if isinstance(process, subprocess.Popen) and process.poll() is None:
+                process.terminate()
+            directory = job.get("directory")
+            if isinstance(directory, Path):
+                shutil.rmtree(directory, ignore_errors=True)
     return {"status": "reserved", "courtesy_seconds": PLAYBACK_COURTESY_SECONDS}
 
 
+@app.get("/api/v1/items/{item_id}/playback-mode")
+def get_item_playback_mode(item_id: str,
+                           device_id: str = Depends(require_client)) -> dict[str, str]:
+    _, media = get_media_file(item_id)
+    scope = "series" if media["series_node_id"] else "item"
+    scope_id = media["series_node_id"] or item_id
+    with closing(database()) as connection:
+        mode = _playback_mode_for_scope(connection, scope, scope_id)
+    return {"scope": scope, "scope_id": scope_id, "mode": mode}
+
+
+@app.post("/api/v1/items/{item_id}/playback-mode")
+def set_item_playback_mode(item_id: str, payload: PlaybackModeRequest,
+                           device_id: str = Depends(require_client)) -> dict[str, str]:
+    _, media = get_media_file(item_id)
+    scope = "series" if media["series_node_id"] else "item"
+    scope_id = media["series_node_id"] or item_id
+    with closing(database()) as connection:
+        connection.execute(
+            """INSERT INTO playback_modes(scope, scope_id, mode, updated_at) VALUES (?, ?, ?, ?)
+               ON CONFLICT(scope, scope_id) DO UPDATE SET mode=excluded.mode,
+               updated_at=excluded.updated_at""",
+            (scope, scope_id, payload.mode, datetime.now(timezone.utc).isoformat()),
+        )
+        connection.commit()
+    return {"scope": scope, "scope_id": scope_id, "mode": payload.mode}
+
+
+@app.post("/api/v1/catalog/{node_id}/playback-mode")
+def set_series_playback_mode(node_id: str, payload: PlaybackModeRequest,
+                             device_id: str = Depends(require_client)) -> dict[str, str]:
+    with closing(database()) as connection:
+        node = connection.execute(
+            "SELECT id, kind FROM catalog_nodes WHERE id=? AND available=1", (node_id,),
+        ).fetchone()
+        if node is None or node["kind"] != "series":
+            raise HTTPException(status_code=404, detail="Series not found")
+        connection.execute(
+            """INSERT INTO playback_modes(scope, scope_id, mode, updated_at) VALUES ('series', ?, ?, ?)
+               ON CONFLICT(scope, scope_id) DO UPDATE SET mode=excluded.mode,
+               updated_at=excluded.updated_at""",
+            (node_id, payload.mode, datetime.now(timezone.utc).isoformat()),
+        )
+        connection.commit()
+    return {"scope": "series", "scope_id": node_id, "mode": payload.mode}
+
+
+@app.get("/api/v1/catalog/{node_id}/playback-mode")
+def get_series_playback_mode(node_id: str,
+                             device_id: str = Depends(require_client)) -> dict[str, str]:
+    with closing(database()) as connection:
+        node = connection.execute(
+            "SELECT id, kind FROM catalog_nodes WHERE id=? AND available=1", (node_id,),
+        ).fetchone()
+        if node is None or node["kind"] != "series":
+            raise HTTPException(status_code=404, detail="Series not found")
+        mode = _playback_mode_for_scope(connection, "series", node_id)
+    return {"scope": "series", "scope_id": node_id, "mode": mode}
+
+
 @app.post("/api/v1/items/{item_id}/playback-ticket")
-def create_playback_ticket(item_id: str, device_id: str = Depends(require_client)) -> dict[str, object]:
-    get_media_file(item_id)
+def create_playback_ticket(item_id: str,
+                           payload: PlaybackTicketRequest = Body(default=PlaybackTicketRequest()),
+                           device_id: str = Depends(require_client)) -> dict[str, object]:
+    _, media = get_media_file(item_id)
+    mode_scope = "series" if media["series_node_id"] else "item"
+    mode_scope_id = media["series_node_id"] or item_id
+    with closing(database()) as connection:
+        mode = _playback_mode_for_scope(connection, mode_scope, mode_scope_id)
     now = time.time()
     session_id = ""
     with closing(database()) as connection:
@@ -4724,27 +4872,40 @@ def create_playback_ticket(item_id: str, device_id: str = Depends(require_client
 
     ticket = secrets.token_urlsafe(32)
     with PLAYBACK_TICKET_LOCK:
-        expired = [key for key, (_, expiry, _, _) in PLAYBACK_TICKETS.items() if expiry <= now]
+        expired = [key for key, grant in PLAYBACK_TICKETS.items() if grant[1] <= now]
         for key in expired:
             PLAYBACK_TICKETS.pop(key, None)
         PLAYBACK_TICKETS[ticket] = (item_id, now + PLAYBACK_TICKET_TTL_SECONDS,
-                                   device_id, session_id)
+                                   device_id, session_id, mode, payload.start_position_ms)
+    with PLAYBACK_TRANSCODE_LOCK:
+        for expired_ticket in expired:
+            old_job = PLAYBACK_TRANSCODE_JOBS.pop(expired_ticket, None)
+            if old_job is None:
+                continue
+            old_process = old_job.get("process")
+            if isinstance(old_process, subprocess.Popen) and old_process.poll() is None:
+                old_process.terminate()
+            old_directory = old_job.get("directory")
+            if isinstance(old_directory, Path):
+                shutil.rmtree(old_directory, ignore_errors=True)
     return {
-        "url": f"/api/v1/playback/{ticket}",
+        "url": (f"/api/v1/playback/{ticket}/index.m3u8" if mode == "transcode"
+                else f"/api/v1/playback/{ticket}"),
         "expires_in": PLAYBACK_TICKET_TTL_SECONDS,
         "session_id": session_id,
+        "mode": mode,
+        "position_offset_ms": payload.start_position_ms if mode == "transcode" else 0,
     }
 
 
-@app.get("/api/v1/playback/{ticket}")
-def stream_with_playback_ticket(ticket: str, request: Request):
+def _playback_ticket_grant(ticket: str) -> tuple[str, str, str, str, int]:
     now = time.time()
     with PLAYBACK_TICKET_LOCK:
         grant = PLAYBACK_TICKETS.get(ticket)
         if grant is None or grant[1] <= now:
             PLAYBACK_TICKETS.pop(ticket, None)
             raise HTTPException(status_code=401, detail="Playback ticket expired or invalid")
-        item_id, _, device_id, session_id = grant
+        item_id, _, device_id, session_id, mode, start_position_ms = grant
     if session_id:
         with closing(database()) as connection:
             now = time.time()
@@ -4757,7 +4918,111 @@ def stream_with_playback_ticket(ticket: str, request: Request):
         if session is None or session["status"] != "active" or session["expires_at"] <= now \
                 or session["item_id"] != item_id:
             raise HTTPException(status_code=403, detail="Playback session is no longer active")
+    return item_id, device_id, session_id, mode, start_position_ms
+
+
+def _start_playback_transcode(ticket: str, item_id: str, start_position_ms: int) -> dict[str, object]:
+    with PLAYBACK_TRANSCODE_LOCK:
+        existing = PLAYBACK_TRANSCODE_JOBS.get(ticket)
+        if existing is not None:
+            existing["touched"] = time.time()
+            return existing
+        media_path, _ = get_media_file(item_id)
+        directory = PLAYBACK_TRANSCODE_ROOT / ticket
+        directory.mkdir(parents=True, exist_ok=True)
+        playlist = directory / "index.m3u8"
+        segment_pattern = directory / "segment_%06d.ts"
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
+            "-ss", f"{start_position_ms / 1000:.3f}", "-i", str(media_path),
+            "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+            "-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+            "-threads", os.getenv("TRANSCODE_THREADS", "2"),
+            "-force_key_frames", "expr:gte(t,n_forced*4)",
+            "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+            "-af", "aresample=async=1000:first_pts=0",
+            "-max_muxing_queue_size", "2048",
+            "-f", "hls", "-hls_time", "4", "-hls_playlist_type", "event",
+            "-hls_list_size", "0", "-hls_flags", "independent_segments+temp_file",
+            "-hls_segment_filename", str(segment_pattern), str(playlist),
+        ]
+        log_path = directory / "ffmpeg.log"
+        with log_path.open("ab") as log_file:
+            try:
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=log_file)
+            except OSError as exc:
+                raise HTTPException(status_code=503,
+                                    detail=f"No se pudo iniciar FFmpeg: {exc}") from None
+        job: dict[str, object] = {
+            "directory": directory, "playlist": playlist, "process": process,
+            "touched": time.time(), "log": log_path,
+        }
+        PLAYBACK_TRANSCODE_JOBS[ticket] = job
+        return job
+
+
+def _wait_for_transcode_asset(ticket: str, asset: str) -> Path:
+    item_id, _, _, mode, start_position_ms = _playback_ticket_grant(ticket)
+    if mode != "transcode":
+        raise HTTPException(status_code=404, detail="Transcoded playback is not enabled")
+    job = _start_playback_transcode(ticket, item_id, start_position_ms)
+    directory = job["directory"]
+    if not isinstance(directory, Path):
+        raise HTTPException(status_code=500, detail="Invalid transcode job")
+    if asset == "index.m3u8":
+        path = directory / asset
+        timeout = 45.0
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.is_file() and path.stat().st_size > 0:
+                content = path.read_text(errors="replace")
+                segment_names = re.findall(r"(?m)^(segment_[0-9]{6}\.ts)$", content)
+                if segment_names and (directory / segment_names[0]).is_file():
+                    return path
+            process = job.get("process")
+            if isinstance(process, subprocess.Popen) and process.poll() is not None:
+                break
+            time.sleep(0.1)
+    else:
+        path = directory / asset
+        timeout = 60.0
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.is_file():
+                return path
+            process = job.get("process")
+            if isinstance(process, subprocess.Popen) and process.poll() is not None:
+                break
+            time.sleep(0.1)
+    log_path = job.get("log")
+    details = ""
+    if isinstance(log_path, Path) and log_path.is_file():
+        try:
+            details = log_path.read_text(errors="replace")[-1200:].strip()
+        except OSError:
+            pass
+    raise HTTPException(status_code=502,
+                        detail="FFmpeg no pudo preparar el vídeo." + (f" {details}" if details else ""))
+
+
+@app.get("/api/v1/playback/{ticket}")
+def stream_with_playback_ticket(ticket: str, request: Request):
+    item_id, _, _, mode, _ = _playback_ticket_grant(ticket)
+    if mode == "transcode":
+        return RedirectResponse(url=f"/api/v1/playback/{ticket}/index.m3u8", status_code=307)
     return _stream_item(item_id, request)
+
+
+@app.get("/api/v1/playback/{ticket}/{asset}")
+def stream_transcoded_asset(ticket: str, asset: str):
+    if asset != "index.m3u8" and re.fullmatch(r"segment_[0-9]{6}\.ts", asset) is None:
+        raise HTTPException(status_code=404, detail="Transcode asset not found")
+    path = _wait_for_transcode_asset(ticket, asset)
+    media_type = "application/vnd.apple.mpegurl" if asset.endswith(".m3u8") else "video/mp2t"
+    return FileResponse(path, media_type=media_type,
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/v1/items/{item_id}/stream")

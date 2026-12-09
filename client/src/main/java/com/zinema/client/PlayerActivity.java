@@ -46,6 +46,7 @@ public class PlayerActivity extends Activity {
     private String playbackSessionId;
     private String playbackApiBase;
     private String playbackApiToken;
+    private long positionOffsetMs;
     private VideoView videoView;
     private FrameLayout playerRoot;
     private boolean internalPlayer;
@@ -125,6 +126,7 @@ public class PlayerActivity extends Activity {
         playbackSessionId = getIntent().getStringExtra("playback_session_id");
         playbackApiBase = getIntent().getStringExtra("playback_api_base");
         playbackApiToken = getIntent().getStringExtra("playback_api_token");
+        positionOffsetMs = Math.max(0L, getIntent().getLongExtra("position_offset", 0L));
         if (playbackSessionId != null && !playbackSessionId.isEmpty())
             progressHandler.post(playbackHeartbeat);
         String nextRaw = getIntent().getStringExtra("next_episode_json");
@@ -150,7 +152,8 @@ public class PlayerActivity extends Activity {
 
         Intent vlc = new Intent(Intent.ACTION_VIEW);
         vlc.setComponent(new ComponentName("org.videolan.vlc", "org.videolan.vlc.StartActivity"));
-        vlc.setDataAndType(Uri.parse(url), "video/*");
+        vlc.setDataAndType(Uri.parse(url), url.endsWith(".m3u8")
+                ? "application/vnd.apple.mpegurl" : "video/*");
         vlc.putExtra("title", title == null ? "Zinema" : title);
         vlc.putExtra("position", (int) Math.max(0L, resumeAt));
         vlc.putExtra("return_result", true);
@@ -481,10 +484,12 @@ public class PlayerActivity extends Activity {
         if (data != null) {
             long position = data.getLongExtra("extra_position", -1L);
             long duration = data.getLongExtra("extra_duration", -1L);
-            if (isComplete(position, duration)) {
+            long sourcePosition = position < 0 ? position : position + positionOffsetMs;
+            long sourceDuration = duration < 0 ? duration : duration + positionOffsetMs;
+            if (isComplete(sourcePosition, sourceDuration)) {
                 markCompleted();
-            } else if (position > 10000L) {
-                saveProgress(position);
+            } else if (sourcePosition > 10000L) {
+                saveProgress(sourcePosition);
                 markProfileStateDirty();
             }
         }
@@ -607,8 +612,8 @@ public class PlayerActivity extends Activity {
             finish();
             return;
         }
-        long position = Math.max(0, videoView.getCurrentPosition());
-        long duration = Math.max(0, videoView.getDuration());
+        long position = Math.max(0, videoView.getCurrentPosition()) + positionOffsetMs;
+        long duration = Math.max(0, videoView.getDuration()) + positionOffsetMs;
         if (completed || isComplete(position, duration)) {
             markCompleted();
         } else if (position > 10000L) {
@@ -627,8 +632,8 @@ public class PlayerActivity extends Activity {
 
     private void saveCurrentProgress(boolean completed) {
         if (videoView == null || !prepared) return;
-        long position = Math.max(0, videoView.getCurrentPosition());
-        long duration = Math.max(0, videoView.getDuration());
+        long position = Math.max(0, videoView.getCurrentPosition()) + positionOffsetMs;
+        long duration = Math.max(0, videoView.getDuration()) + positionOffsetMs;
         if (completed || isComplete(position, duration)) {
             markCompleted();
         } else if (position > 10000L) {
