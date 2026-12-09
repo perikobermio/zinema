@@ -145,15 +145,17 @@ public class PlayerActivity extends Activity {
 
         boolean preferVlc = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
                 .getString("player", "builtin").equals("vlc");
-        if (!preferVlc) {
+        boolean hlsPlayback = url.toLowerCase(Locale.ROOT).endsWith(".m3u8");
+        if (!preferVlc && !hlsPlayback) {
             startInternalPlayer(url, resumeAt);
             return;
         }
 
         Intent vlc = new Intent(Intent.ACTION_VIEW);
         vlc.setComponent(new ComponentName("org.videolan.vlc", "org.videolan.vlc.StartActivity"));
-        vlc.setDataAndType(Uri.parse(url), url.endsWith(".m3u8")
-                ? "application/vnd.apple.mpegurl" : "video/*");
+        // HLS streams need a full video decoder and controls; VLC handles them more
+        // consistently than Android's legacy VideoView, so use it even in builtin mode.
+        vlc.setDataAndType(Uri.parse(url), "video/*");
         vlc.putExtra("title", title == null ? "Zinema" : title);
         vlc.putExtra("position", (int) Math.max(0L, resumeAt));
         vlc.putExtra("return_result", true);
