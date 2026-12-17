@@ -2156,20 +2156,39 @@ def _playback_transcode_cleanup_loop() -> None:
         with PLAYBACK_TRANSCODE_LOCK:
             expired_jobs = [ticket for ticket in PLAYBACK_TRANSCODE_JOBS
                             if ticket not in active_tickets]
-            for ticket in expired_jobs:
-                job = PLAYBACK_TRANSCODE_JOBS.pop(ticket, None)
-                if job is None:
-                    continue
-                process = job.get("process")
-                if isinstance(process, subprocess.Popen) and process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                directory = job.get("directory")
-                if isinstance(directory, Path):
-                    shutil.rmtree(directory, ignore_errors=True)
+            jobs = [PLAYBACK_TRANSCODE_JOBS.pop(ticket) for ticket in expired_jobs
+                    if ticket in PLAYBACK_TRANSCODE_JOBS]
+        for job in jobs:
+            _finish_playback_transcode_job(job)
+
+
+def _finish_playback_transcode_job(job: dict[str, object]) -> None:
+    process = job.get("process")
+    if isinstance(process, subprocess.Popen) and process.poll() is None:
+        try:
+            process.terminate()
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+        except OSError:
+            pass
+    directory = job.get("directory")
+    if isinstance(directory, Path):
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _stop_playback_transcode(ticket: str) -> None:
+    with PLAYBACK_TRANSCODE_LOCK:
+        job = PLAYBACK_TRANSCODE_JOBS.pop(ticket, None)
+    if job is not None:
+        _finish_playback_transcode_job(job)
 
 
 @app.on_event("startup")
@@ -4739,18 +4758,21 @@ def release_playback_session(session_id: str,
                            if grant[2] == device_id and grant[3] == session_id]
         for ticket in session_tickets:
             PLAYBACK_TICKETS.pop(ticket, None)
-    with PLAYBACK_TRANSCODE_LOCK:
-        for ticket in session_tickets:
-            job = PLAYBACK_TRANSCODE_JOBS.pop(ticket, None)
-            if job is None:
-                continue
-            process = job.get("process")
-            if isinstance(process, subprocess.Popen) and process.poll() is None:
-                process.terminate()
-            directory = job.get("directory")
-            if isinstance(directory, Path):
-                shutil.rmtree(directory, ignore_errors=True)
+    for ticket in session_tickets:
+        _stop_playback_transcode(ticket)
     return {"status": "reserved", "courtesy_seconds": PLAYBACK_COURTESY_SECONDS}
+
+
+@app.post("/api/v1/playback/{ticket}/release")
+def release_playback_ticket(ticket: str,
+                            device_id: str = Depends(require_client)) -> dict[str, str]:
+    with PLAYBACK_TICKET_LOCK:
+        grant = PLAYBACK_TICKETS.get(ticket)
+        if grant is not None and grant[2] != device_id:
+            raise HTTPException(status_code=404, detail="Playback ticket not found")
+        PLAYBACK_TICKETS.pop(ticket, None)
+    _stop_playback_transcode(ticket)
+    return {"status": "released"}
 
 
 @app.get("/api/v1/items/{item_id}/playback-mode")

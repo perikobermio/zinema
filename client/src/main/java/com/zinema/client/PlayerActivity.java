@@ -44,6 +44,7 @@ public class PlayerActivity extends Activity {
     private String progressKey;
     private String profileId;
     private String playbackSessionId;
+    private String playbackTicketId;
     private String playbackApiBase;
     private String playbackApiToken;
     private long positionOffsetMs;
@@ -65,6 +66,7 @@ public class PlayerActivity extends Activity {
     private final Handler progressHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService playbackSessionIo = Executors.newSingleThreadExecutor();
     private boolean playbackSessionReleased;
+    private boolean playbackTicketReleased;
     private boolean preservePlaybackSessionOnFinish;
     private final Runnable hideControlsTicker = () -> {
         if (controlsPanel != null) {
@@ -113,6 +115,7 @@ public class PlayerActivity extends Activity {
         super.onCreate(state);
         hideSystemUi();
         String url = getIntent().getStringExtra("url");
+        playbackTicketId = playbackTicketFromUrl(url);
         path = getIntent().getStringExtra("path");
         title = getIntent().getStringExtra("title");
         posterUrl = getIntent().getStringExtra("poster_url");
@@ -567,8 +570,22 @@ public class PlayerActivity extends Activity {
         progressHandler.removeCallbacks(playbackHeartbeat);
         progressHandler.removeCallbacks(hideControlsTicker);
         progressHandler.removeCallbacks(controlsTicker);
-        if (isFinishing() && !preservePlaybackSessionOnFinish) releasePlaybackSession();
+        if (isFinishing()) {
+            if (!preservePlaybackSessionOnFinish) releasePlaybackSession();
+            else releasePlaybackTicket();
+        }
         super.onDestroy();
+    }
+
+    private String playbackTicketFromUrl(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try {
+            java.util.List<String> segments = Uri.parse(url).getPathSegments();
+            for (int i = 0; i + 1 < segments.size(); i++) {
+                if ("playback".equals(segments.get(i))) return segments.get(i + 1);
+            }
+        } catch (Exception ignored) { }
+        return "";
     }
 
     private void sendPlaybackSessionRequest(String action) {
@@ -595,10 +612,36 @@ public class PlayerActivity extends Activity {
     }
 
     private void releasePlaybackSession() {
+        releasePlaybackTicket();
         if (playbackSessionReleased || playbackSessionId == null || playbackSessionId.isEmpty()) return;
         playbackSessionReleased = true;
         progressHandler.removeCallbacks(playbackHeartbeat);
         sendPlaybackSessionRequest("release");
+    }
+
+    private void releasePlaybackTicket() {
+        if (playbackTicketReleased || playbackTicketId == null || playbackTicketId.isEmpty()
+                || playbackApiBase == null || playbackApiToken == null
+                || playbackApiBase.isEmpty() || playbackApiToken.isEmpty()) return;
+        playbackTicketReleased = true;
+        String ticketId = playbackTicketId;
+        playbackSessionIo.execute(() -> {
+            HttpURLConnection connection = null;
+            try {
+                String endpoint = playbackApiBase + "/api/v1/playback/" + ticketId + "/release";
+                connection = (HttpURLConnection) new URL(endpoint).openConnection();
+                connection.setRequestMethod("POST");
+                connection.setConnectTimeout(6000);
+                connection.setReadTimeout(6000);
+                connection.setRequestProperty("Authorization", "Bearer " + playbackApiToken);
+                connection.setDoOutput(true);
+                connection.getOutputStream().close();
+                connection.getResponseCode();
+            } catch (Exception ignored) {
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
+        });
     }
 
     private void finishWithProgress(boolean completed) {

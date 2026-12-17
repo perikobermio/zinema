@@ -197,6 +197,7 @@ public class MainActivity extends Activity {
     static final String DEFAULT_SERVER = ServerConfig.DEFAULT_SERVER;
     static final String CLIENT_TOKEN_ALIAS = "zinema_client_device_token";
     static final long CATALOG_CACHE_TTL_MS = 30000L;
+    static final long BACK_NAVIGATION_DEBOUNCE_MS = 850L;
     static final long IMAGE_DISK_CACHE_MAX_BYTES = 160L * 1024L * 1024L;
     final ExecutorService io = Executors.newFixedThreadPool(4);
     final ExecutorService startupStatusIo = Executors.newFixedThreadPool(2);
@@ -305,6 +306,7 @@ public class MainActivity extends Activity {
     boolean startupPrefetchPending = true;
     boolean startupPrefetchReady;
     boolean startupHomeAwaiting;
+    boolean startupIntroFinished;
     List<JSONObject> startupMovies = new ArrayList<>();
     List<JSONObject> startupSeries = new ArrayList<>();
     List<JSONObject> startupHomeCatalog = new ArrayList<>();
@@ -555,6 +557,21 @@ public class MainActivity extends Activity {
 
     void finishIntro() {
         if (!introShowing || isFinishing()) return;
+        // La intro y la precarga del catálogo avanzan a la vez. Si la animación
+        // termina antes que la red, mantenla visible hasta tener los datos de Inicio.
+        if (!clientApiToken().isEmpty() && introWebView != null && startupPrefetchPending) {
+            startupIntroFinished = true;
+            startupHomeAwaiting = true;
+            consumeStartupPrefetch();
+            return;
+        }
+        closeIntroView();
+        if (clientApiToken().isEmpty()) showLoginScreen();
+        else loadHome();
+    }
+
+    void closeIntroView() {
+        if (!introShowing) return;
         introShowing = false;
         if (introWebView != null) {
             introWebView.stopLoading();
@@ -563,8 +580,6 @@ public class MainActivity extends Activity {
             introWebView.destroy();
             introWebView = null;
         }
-        if (clientApiToken().isEmpty()) showLoginScreen();
-        else loadHome();
     }
 
     void startStartupPrefetch() {
@@ -654,6 +669,10 @@ public class MainActivity extends Activity {
             homeCatalogList = startupHomeCatalog;
             remoteProfiles = startupRemoteProfiles;
             error = startupPrefetchError;
+        }
+        if (startupIntroFinished) {
+            startupIntroFinished = false;
+            closeIntroView();
         }
         boolean hasRemoteProfiles = false;
         if (remoteProfiles != null) {
@@ -2859,7 +2878,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(-2, d(42));
         backParams.bottomMargin = d(6);
         body.addView(back, backParams);
-        back.setOnClickListener(v -> backFromProfileEditor());
+        back.setOnClickListener(v -> onBackPressed());
         body.addView(label(existing == null ? t("Crear perfil") : t("Editar perfil"), 25, Color.WHITE, true));
         LinearLayout buttons = new LinearLayout(this);
         buttons.setGravity(Gravity.CENTER_VERTICAL);
@@ -2873,7 +2892,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(0, d(48), 1);
         cancelParams.leftMargin = d(8);
         buttons.addView(cancel, cancelParams);
-        cancel.setOnClickListener(v -> backFromProfileEditor());
+        cancel.setOnClickListener(v -> onBackPressed());
         if (existing != null) {
             Button delete = actionButton(t("Eliminar"), false);
             LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(0, d(48), 1);
@@ -12506,7 +12525,9 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (System.currentTimeMillis() < ignoreBackUntilMs) return;
+        long now = System.currentTimeMillis();
+        if (now < ignoreBackUntilMs) return;
+        ignoreBackUntilMs = now + BACK_NAVIGATION_DEBOUNCE_MS;
         if (introShowing) { finishIntro(); return; }
         if (clientApiToken().isEmpty()) {
             finishAndRemoveTask();
