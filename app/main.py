@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import mimetypes
 import os
 import re
@@ -37,6 +38,8 @@ from app.tmdb import (apply_tmdb_id, enrich_pending, get_candidate_details,
                       search_image_options, search_metadata_candidates,
                       _image_config, _save_image, normalize_genres)
 from app.video_thumbnails import extract_episode_thumbnails
+
+logger = logging.getLogger(__name__)
 
 MEDIA_ROOTS = {
     "movies": Path(os.getenv("MOVIES_ROOT", "/library/movies")).resolve(),
@@ -4173,6 +4176,7 @@ def approve_content_request(request_id: str,
         message_id = send_telegram_message(content_request_telegram_caption(request_data, details), thumbnail)
     except Exception as exc:
         error = str(exc)[:500]
+        logger.error("Telegram validation failed for content request %s: %s", request_id, error)
         with closing(database()) as connection:
             connection.execute(
                 """UPDATE content_requests SET status='pending', reviewed_at=NULL,

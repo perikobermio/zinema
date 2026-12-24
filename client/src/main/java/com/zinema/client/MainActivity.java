@@ -673,6 +673,9 @@ public class MainActivity extends Activity {
         if (startupIntroFinished) {
             startupIntroFinished = false;
             closeIntroView();
+            // La intro reemplaza el contenido de la Activity. Restaura la
+            // estructura normal antes de que este método renderice Inicio.
+            buildShell("Inicio");
         }
         boolean hasRemoteProfiles = false;
         if (remoteProfiles != null) {
@@ -11443,6 +11446,11 @@ public class MainActivity extends Activity {
                     loadContentRequestControls(slot);
                 });
             } catch (Exception e) {
+                String errorMessage = e.getMessage() == null ? "" : e.getMessage();
+                if ("approve".equals(action) || "resend".equals(action)) {
+                    android.util.Log.e("Zinema", "Content request " + action + " failed ("
+                            + requestId + "): " + errorMessage);
+                }
                 runOnUiThread(() -> {
                     button.setEnabled(true);
                     Toast.makeText(this, t("No se pudo actualizar la solicitud: ") + e.getMessage(),
