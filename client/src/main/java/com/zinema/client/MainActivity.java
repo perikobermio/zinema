@@ -84,7 +84,6 @@ import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -3748,7 +3747,8 @@ public class MainActivity extends Activity {
                     JSONObject fullSeries = getJson("/api/v1/catalog/" + enc(seriesId));
                     checked = true;
                     List<JSONObject> seasons = toList(fullSeries.optJSONArray("children"));
-                    Collections.sort(seasons, Comparator.comparingInt(value -> value.optInt("season_number")));
+                    Collections.sort(seasons, (left, right) ->
+                            Integer.compare(left.optInt("season_number"), right.optInt("season_number")));
                     boolean hasActiveEpisode = false;
                     int lastSeenIndex = -1;
                     List<JSONObject> orderedFiles = new ArrayList<>();
@@ -4871,7 +4871,8 @@ public class MainActivity extends Activity {
         long total = 0;
         for (File file : files) total += file.length();
         if (total <= IMAGE_DISK_CACHE_MAX_BYTES) return;
-        java.util.Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+        java.util.Arrays.sort(files,
+                (left, right) -> Long.compare(left.lastModified(), right.lastModified()));
         for (File file : files) {
             if (total <= IMAGE_DISK_CACHE_MAX_BYTES) break;
             long size = file.length();
@@ -6578,7 +6579,10 @@ public class MainActivity extends Activity {
                 .setTitle(t("Selecciona los géneros"))
                 .setMultiChoiceItems(displayLabels, checked, (dialog, which, isChecked) -> {
                     String genre = labels[which];
-                    selected.removeIf(item -> item.equalsIgnoreCase(genre));
+                    java.util.Iterator<String> selectedIterator = selected.iterator();
+                    while (selectedIterator.hasNext()) {
+                        if (selectedIterator.next().equalsIgnoreCase(genre)) selectedIterator.remove();
+                    }
                     if (isChecked) selected.add(genre);
                     button.setText(genrePickerText(selected.size()));
                 })
@@ -7152,7 +7156,9 @@ public class MainActivity extends Activity {
                 seasons.add(placeholder);
             }
         }
-        Collections.sort(seasons, Comparator.comparingInt(value -> value.optInt("season_number", Integer.MAX_VALUE)));
+        Collections.sort(seasons, (left, right) -> Integer.compare(
+                left.optInt("season_number", Integer.MAX_VALUE),
+                right.optInt("season_number", Integer.MAX_VALUE)));
         if (seasons.isEmpty()) {
             addEmpty(t("No se encontraron temporadas."));
             return;
@@ -7288,8 +7294,8 @@ public class MainActivity extends Activity {
             allSeasons.add(child);
             if (!child.optBoolean("is_placeholder")) availableSeasons.add(child);
         }
-        Collections.sort(availableSeasons,
-                Comparator.comparingInt(value -> value.optInt("season_number")));
+        Collections.sort(availableSeasons, (left, right) ->
+                Integer.compare(left.optInt("season_number"), right.optInt("season_number")));
         JSONArray missingNumbers = seriesNode.optJSONArray("missing_seasons");
         if (missingNumbers != null) {
             for (int i = 0; i < missingNumbers.length(); i++) {
@@ -7315,7 +7321,9 @@ public class MainActivity extends Activity {
                 seasonsByNumber.put(number, season);
             }
         }
-        Collections.sort(allSeasons, Comparator.comparingInt(value -> value.optInt("season_number", Integer.MAX_VALUE)));
+        Collections.sort(allSeasons, (left, right) -> Integer.compare(
+                left.optInt("season_number", Integer.MAX_VALUE),
+                right.optInt("season_number", Integer.MAX_VALUE)));
         if (!allSeasons.isEmpty()) {
             LinearLayout section = new LinearLayout(this);
             section.setOrientation(LinearLayout.VERTICAL);
@@ -8773,7 +8781,8 @@ public class MainActivity extends Activity {
         io.execute(() -> {
             try {
                 List<JSONObject> seasons = toList(seasonNodes);
-                Collections.sort(seasons, Comparator.comparingInt(value -> value.optInt("season_number")));
+                Collections.sort(seasons, (left, right) ->
+                        Integer.compare(left.optInt("season_number"), right.optInt("season_number")));
                 List<JSONObject> episodes = new ArrayList<>();
                 for (JSONObject seasonStub : seasons) {
                     String seasonId = seasonStub.optString("id", "");
@@ -12051,7 +12060,8 @@ public class MainActivity extends Activity {
                 list.add(item);
             } catch (JSONException ignored) { }
         }
-        Collections.sort(list, Comparator.comparingInt(value -> value.optInt("season_number")));
+        Collections.sort(list, (left, right) ->
+                Integer.compare(left.optInt("season_number"), right.optInt("season_number")));
         return list;
     }
 
@@ -12347,7 +12357,8 @@ public class MainActivity extends Activity {
         if (seriesId.isEmpty() || "null".equals(seriesId)) return null;
         JSONObject seriesNode = getJson("/api/v1/catalog/" + enc(seriesId));
         List<JSONObject> seasons = toList(seriesNode.optJSONArray("children"));
-        Collections.sort(seasons, Comparator.comparingInt(value -> value.optInt("season_number")));
+        Collections.sort(seasons, (left, right) ->
+                Integer.compare(left.optInt("season_number"), right.optInt("season_number")));
         boolean afterCurrent = false;
         for (JSONObject entry : seasons) {
             if (seasonId.equals(entry.optString("id"))) { afterCurrent = true; continue; }
@@ -12374,7 +12385,8 @@ public class MainActivity extends Activity {
         if (seriesId.isEmpty() || "null".equals(seriesId)) return null;
         JSONObject seriesNode = getJson("/api/v1/catalog/" + enc(seriesId));
         List<JSONObject> seasons = toList(seriesNode.optJSONArray("children"));
-        Collections.sort(seasons, Comparator.comparingInt(value -> value.optInt("season_number")));
+        Collections.sort(seasons, (left, right) ->
+                Integer.compare(left.optInt("season_number"), right.optInt("season_number")));
         int currentIndex = -1;
         for (int i = 0; i < seasons.size(); i++) {
             if (seasonId.equals(seasons.get(i).optString("id"))) {
